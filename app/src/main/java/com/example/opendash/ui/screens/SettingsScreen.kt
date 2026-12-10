@@ -122,11 +122,11 @@ fun SettingsScreen(
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f)) {
                     Text("Painel nativo sem vídeo", color = TextHi, fontSize = 15.sp)
-                    Text("Teste: desliga a projeção do mapa, mantém GPS e envio de dados de rota. O painel decide quais instrumentos mostra.", color = TextMid, fontSize = 12.sp)
+                    Text("Teste com a moto já conectada e parada: suspende somente o vídeo; o GPS e a conexão continuam.", color = TextMid, fontSize = 12.sp)
                 }
-                Switch(checked = dash.nativeOnly, onCheckedChange = { dashViewModel.setNativeOnly(it) })
+                Switch(checked = dash.nativeOnly, enabled = conn == ConnectionState.Connected, onCheckedChange = { dashViewModel.setNativeOnly(it) })
             }
-            Text("Desconecte e reconecte para aplicar. Desative para voltar ao mapa completo.", color = TextMid, fontSize = 12.sp)
+            Text("Conecte normalmente primeiro. Ative após o mapa aparecer. Desative para retomar o mapa sem reconectar.", color = TextMid, fontSize = 12.sp)
         }
         SectionLabel("Mapa")
         SettingsGroup(padding = 14.dp) {

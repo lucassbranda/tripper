@@ -43,6 +43,7 @@ class DashSession(private val scope: CoroutineScope) {
     // Opt-in compatibility experiment; initial authentication is unchanged.
     @Volatile var respectNativeMode = false
     @Volatile var nativeOnly = false
+        private set
     @Volatile private var routeOpening = false
     private var routeTransitionJob: Job? = null
     @Volatile var nativeDisplayMode = NativeDisplayMode.UNKNOWN
@@ -55,6 +56,7 @@ class DashSession(private val scope: CoroutineScope) {
     // Read-only count of existing decoded-frame notifications; no wire changes.
     private val decodedCount = java.util.concurrent.atomic.AtomicLong(0)
     val decodedFrames: Long get() = decodedCount.get()
+    @Volatile private var connectionDecodedStart = 0L
 
     @Volatile var destinationName: String = "OpenDash"
 
@@ -140,7 +142,30 @@ class DashSession(private val scope: CoroutineScope) {
         launchRouteCardKeepAlive()
         launchNavInfo()
         launchMediaInfo()
-        socket?.let { if (respectNativeMode && nativeDisplayMode != NativeDisplayMode.UNKNOWN) handleNativeDisplayMode(nativeDisplayMode, it) }
+        // Finish ordinary projection startup before accepting a pause.
+    }
+
+    /** Live diagnostic: never change authentication or initial projection startup. */
+    fun setNativeOnlyLive(enabled: Boolean): Boolean = synchronized(projectionLock) {
+        val sock = socket ?: return@synchronized false
+        if (_state.value != DashState.STREAMING || routeOpening) return@synchronized false
+        nativeOnly = enabled
+        if (enabled != projectionPaused) {
+            if (enabled) {
+                projectionPaused = true
+                projectionRevision++
+                sock.send(DashCommands.projectionStop())
+                sock.send(DashCommands.projectionOff())
+                if (navChromeEnabled) sock.send(liveRouteCard(projectionOn = false))
+            } else {
+                sock.send(DashCommands.projectionFrame())
+                sock.send(DashCommands.projectionOn())
+                if (navChromeEnabled) sock.send(liveRouteCard(projectionOn = true))
+                projectionRevision++
+                projectionPaused = false
+            }
+        }
+        true
     }
 
     fun sendRtp(packet: ByteArray) {
@@ -151,7 +176,7 @@ class DashSession(private val scope: CoroutineScope) {
     // The experimental transition only uses existing, display-only commands.
     private fun handleNativeDisplayMode(mode: NativeDisplayMode, sock: DashSocket) {
         nativeDisplayMode = mode
-        if (!respectNativeMode || nativeOnly || _state.value != DashState.STREAMING) return
+        if (!respectNativeMode || nativeOnly || _state.value != DashState.STREAMING || decodedFrames == connectionDecodedStart) return
         synchronized(projectionLock) {
             if (sock !== socket || _state.value != DashState.STREAMING) return
             val pause = mode == NativeDisplayMode.ANALOG
@@ -221,6 +246,7 @@ class DashSession(private val scope: CoroutineScope) {
         navInfoJob?.cancel(); mediaInfoJob?.cancel()
         navActive = false
         navChromeEnabled = false
+        nativeOnly = false
         projectionPaused = false
         nativeDisplayMode = NativeDisplayMode.UNKNOWN
         socket?.let {
@@ -245,7 +271,9 @@ class DashSession(private val scope: CoroutineScope) {
                 return
             }
 
-            projectionPaused = nativeOnly
+            nativeOnly = false
+            projectionPaused = false
+            connectionDecodedStart = decodedFrames
             routeOpening = false
             nativeDisplayMode = NativeDisplayMode.UNKNOWN
             auth = DashAuth(ssid)
@@ -269,13 +297,12 @@ class DashSession(private val scope: CoroutineScope) {
             while (!authConfirmed && System.currentTimeMillis() < deadline) delay(100)
 
             if (!authConfirmed) {
-                fail("Auth timed out — no 07 01 01 from dash. Check SSID matches '$ssid'.")
+                fail("Wi-Fi conectado, mas o painel não confirmou a autenticação (07 01 01). Reconecte com o aplicativo oficial fechado.")
                 return
             }
             DebugLog.i(TAG) { "Authenticated ✓" }
 
-            if (respectNativeMode && nativeDisplayMode == NativeDisplayMode.ANALOG) projectionPaused = true
-            if (navChromeEnabled) enterNavMode(sock) else if (!projectionPaused) enterIdleProjectionMode(sock)
+            if (navChromeEnabled) enterNavMode(sock) else enterIdleProjectionMode(sock)
             _state.value = DashState.READY
             DebugLog.i(TAG) { "READY ✓" }
 

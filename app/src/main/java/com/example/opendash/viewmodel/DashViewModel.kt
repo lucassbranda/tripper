@@ -63,7 +63,7 @@ data class DashUiState(
     val wifiPassword: String = "12345678",  // RE Tripper factory passphrase; rider-overridable
     val destinationName: String? = null,
     val errorMessage: String? = null,
-    val mapZoom: Int = 19,
+    val mapZoom: Int = 18,
     val remainingKm: Double? = null,
     val etaMinutes: Int? = null,
     val maneuver: String? = null,
@@ -94,10 +94,9 @@ data class DashUiState(
 
 class DashViewModel(app: Application) : AndroidViewModel(app) {
     private val fpsPreferences = app.getSharedPreferences("navigation_performance", android.content.Context.MODE_PRIVATE)
-    @Volatile private var selectedMode = FrameRateMode.fromFps(fpsPreferences.getInt("max_fps", 4))
+    @Volatile private var selectedMode = FrameRateMode.fromFps(fpsPreferences.getInt("max_fps", 8))
     private val _ui = MutableStateFlow(DashUiState(requestedFps = selectedMode.maxFps,
-        nativeModeEnabled = fpsPreferences.getBoolean("native_mode", false),
-        nativeOnly = fpsPreferences.getBoolean("native_only", false)))
+        nativeModeEnabled = fpsPreferences.getBoolean("native_mode", false), nativeOnly = false))
     val ui = _ui.asStateFlow()
 
     private val session     = DashSession(viewModelScope)
@@ -128,7 +127,7 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
     @Volatile private var route: Route? = null
     @Volatile private var panX = 0f
     @Volatile private var panY = 0f
-    @Volatile private var zoom = 19          // nav-level zoom on the dash (street-level default)
+    @Volatile private var zoom = 18          // nav-level zoom on the dash (street-level default)
     @Volatile private var headingUp = true
     @Volatile private var followMode = true
     @Volatile private var lastManualPanAt = 0L
@@ -143,11 +142,9 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
 
     // Dead-reckoning: last GPS fix + its velocity, so the camera keeps gliding forward
     // between the 1 Hz fixes instead of easing to a stop (the "laggy" feel at speed).
-    private var fixLat = 0.0
-    private var fixLng = 0.0
-    private var fixBearing = 0f
-    private var fixSpeed = 0f             // m/s
-    private var fixWallMs = 0L
+    private val motion = com.example.opendash.dash.map.MotionInterpolator()
+    private var lastTravelHeading = 0f
+    private var lastThermalCheck = 0L
     private var lastFixTime = 0L
     @Volatile private var gpsStatus = GpsStatus.LOST
 
@@ -189,7 +186,7 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
     companion object {
         private const val MANUAL_IDLE_MS = 8_000L
         private const val FORCE_REDRAW_MS = 1_000L
-        private const val SMOOTH_TAU = 0.14      // camera smoothing time constant (s)
+        private const val SMOOTH_TAU = 0.26      // camera smoothing time constant (s)
         private const val FPS_MOVING = 4
         private const val FPS_IDLE = 2
         private const val BTN_CALL_ANSWER = 0x06
@@ -303,8 +300,7 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
         if (_ui.value.stage == ConnStage.STREAMING || _ui.value.stage == ConnStage.AUTH || _ui.value.stage == ConnStage.WIFI) return
         userWantsConnection = true
         session.respectNativeMode = _ui.value.nativeModeEnabled
-        session.nativeOnly = _ui.value.nativeOnly
-        _ui.value = _ui.value.copy(errorMessage = null)
+        _ui.update { it.copy(nativeOnly = false, errorMessage = null) }
         DashKeepAliveService.start(getApplication())
         location.start()
         startRecording()
@@ -677,8 +673,14 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
     // ── Video + nav loop ────────────────────────────────────────────────────
 
     fun setNativeOnly(enabled: Boolean) {
-        fpsPreferences.edit().putBoolean("native_only", enabled).apply()
-        _ui.update { it.copy(nativeOnly = enabled) }
+        if (_ui.value.stage != ConnStage.STREAMING) return
+        viewModelScope.launch(Dispatchers.IO) {
+            val accepted = session.setNativeOnlyLive(enabled)
+            _ui.update {
+                if (accepted) it.copy(nativeOnly = enabled, errorMessage = null)
+                else it.copy(errorMessage = "O mapa ainda está iniciando. Tente novamente com a moto parada.")
+            }
+        }
     }
 
     fun setNativeModeEnabled(enabled: Boolean) {
@@ -709,30 +711,30 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
         encoder?.release()
         var activeMode = selectedMode
         fun prepareMode(mode: FrameRateMode): DashEncoder = DashEncoder(onEncoded, mode).also { it.prepare() }
-        encoder = if (session.nativeOnly) null else try {
+        encoder = try {
             prepareMode(activeMode)
         } catch (e: Exception) {
             DebugLog.e("DashViewModel", { "Requested frame rate unavailable" }, e)
             activeMode = FrameRateMode.COMPATIBILITY
             runCatching { prepareMode(activeMode) }.getOrNull()
         }
-        if (encoder == null && !session.nativeOnly) {
+        if (encoder == null) {
             disconnect()
             _ui.update { it.copy(errorMessage = "Não foi possível iniciar o codificador de vídeo.") }
             return
         }
-        _ui.update { it.copy(activeFps = if (session.nativeOnly) 0 else activeMode.maxFps, targetFps = if (session.nativeOnly) 0 else 2,
+        _ui.update { it.copy(activeFps = activeMode.maxFps, targetFps = 2,
             effectiveFps = 0f, decodedFps = 0f,
             fpsNotice = if (activeMode != selectedMode) "Modo não suportado pelo codificador; usando 4 FPS." else null) }
 
-        frameBitmap = if (session.nativeOnly) null else Bitmap.createBitmap(DashEncoder.WIDTH, DashEncoder.HEIGHT, Bitmap.Config.ARGB_8888)
+        frameBitmap = Bitmap.createBitmap(DashEncoder.WIDTH, DashEncoder.HEIGHT, Bitmap.Config.ARGB_8888)
         lastSignature = ""
         // Fresh camera so it snaps to the first fix instead of gliding from a stale spot.
-        camInit = false; lastTickNs = 0L; lastFixTime = 0L
+        camInit = false; lastTickNs = 0L; lastFixTime = 0L; motion.reset(); lastTravelHeading = 0f
 
         session.startStreaming()
         // Map-only edition: do not subscribe to media or call notifications.
-        if (!session.nativeOnly && route != null) location.location.value?.let { tiles.prefetch(it.latitude, it.longitude) }
+        if (route != null) location.location.value?.let { tiles.prefetch(it.latitude, it.longitude) }
 
         streamJob = viewModelScope.launch(Dispatchers.Default) {
             var lastPrefetch = 0L
@@ -755,7 +757,7 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
                         if (!paused) {
                             lastSignature = ""
                             // Recreate on resume if the hardware cannot request an IDR.
-                            if (runCatching { encoder?.requestSyncFrame() }.isFailure) {
+                            if (encoder == null || runCatching { encoder?.requestSyncFrame() }.isFailure) {
                                 encoder?.release()
                                 encoder = prepareMode(activeMode)
                             }
@@ -766,7 +768,7 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
                         com.example.opendash.dash.protocol.NativeDisplayMode.DIGITAL -> "Digital"
                         else -> "Desconhecido"
                     }
-                    _ui.update { it.copy(projectionPaused = paused, nativeDisplayMode = modeLabel) }
+                    _ui.update { it.copy(projectionPaused = paused, nativeDisplayMode = modeLabel, nativeOnly = session.nativeOnly) }
                     tick(render = !paused)
                     val bmp = frameBitmap
                     val enc = encoder
@@ -847,7 +849,8 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
         var remainingM: Double? = null
         var etaSec: Double? = null
         // Keep the last heading on GPS dropout (tunnels) — don't snap the map to north.
-        var heading = loc?.bearing ?: (if (camInit) camHdg else 0f)
+        if (loc != null && loc.hasBearing() && loc.hasSpeed() && loc.speed >= 1.5f && loc.accuracy <= 35f) lastTravelHeading = loc.bearing
+        val heading = lastTravelHeading
         var offRoute = false
 
         if (r != null && loc != null) {
@@ -863,7 +866,7 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
             // "Indira Enclave" when actually at "Isha"). trackProgress is still used
             // for nav distances + off-route/reroute detection (ns.offRoute), just not
             // to move the displayed marker.
-            if (loc.speed < 0.5f) heading = ns.heading
+            // Keep last reliable travel heading at low speed.
             val speed = if (loc.speed > 0.5f) loc.speed.toDouble() else 11.0
             // Smooth the ETA so it doesn't flicker every second with raw speed; recompute the
             // absolute arrival clock only every 5 s so "arrives 1:32 PM" stays steady.
@@ -918,26 +921,20 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
             offRoute = offRoute,
         ) }
 
-        updateThermal()
+        val monoNow = android.os.SystemClock.elapsedRealtime()
+        if (monoNow - lastThermalCheck >= 2_000L) { updateThermal(); lastThermalCheck = monoNow }
 
         // ── Predictive, framerate-independent camera (CarPlay-smooth) ──
-        // Capture each fresh GPS fix + its velocity for dead-reckoning.
-        if (loc != null && loc.time != lastFixTime) {
-            lastFixTime = loc.time
-            fixLat = loc.latitude; fixLng = loc.longitude
-            fixBearing = loc.bearing; fixSpeed = loc.speed
-            fixWallMs = System.currentTimeMillis()
+        // Interpolate only the visible map; routing above always uses raw fixes.
+        if (loc != null && loc.elapsedRealtimeNanos != lastFixTime) {
+            lastFixTime = loc.elapsedRealtimeNanos
+            motion.accept(loc.latitude, loc.longitude,
+                if (loc.hasSpeed()) loc.speed.toDouble() else 0.0,
+                if (loc.hasBearing() && loc.speed >= 1.5f) loc.bearing.toDouble() else null,
+                loc.accuracy.toDouble(), monoNow,
+                (monoNow - loc.elapsedRealtimeNanos / 1_000_000L).coerceAtLeast(0L))
         }
-        // Extrapolate where the rider IS NOW (last fix + velocity·elapsed), so the camera
-        // doesn't trail the bike between 1 Hz fixes. Only predict while genuinely moving.
-        val rider: Pair<Double, Double>? = when {
-            loc == null -> null
-            fixSpeed > 1.0f -> {
-                val elapsed = ((System.currentTimeMillis() - fixWallMs) / 1000.0).coerceAtMost(1.5)
-                project(fixLat, fixLng, fixBearing.toDouble(), fixSpeed * elapsed)
-            }
-            else -> matchedLat!! to matchedLng!!
-        }
+        val rider = if (loc == null) null else motion.position(monoNow)?.let { it.lat to it.lng }
 
         val haveTarget = rider != null || (dLat != null && dLng != null)
         val targetLat = rider?.first ?: dLat ?: camLat
@@ -1249,7 +1246,7 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
     private fun teardown() {
         navigationGeneration++
         initialRouteJob?.cancel(); rerouteJob?.cancel(); rerouting = false
-        _ui.update { it.copy(recalculating = false, effectiveFps = 0f, decodedFps = 0f, activeFps = 0, targetFps = 0, fpsNotice = null, projectionPaused = false, nativeDisplayMode = "Desconhecido") }
+        _ui.update { it.copy(recalculating = false, effectiveFps = 0f, decodedFps = 0f, activeFps = 0, targetFps = 0, fpsNotice = null, nativeOnly = false, projectionPaused = false, nativeDisplayMode = "Desconhecido") }
         streamJob?.cancel(); streamJob = null
         stopMediaForwarding()
         encoder?.release(); encoder = null

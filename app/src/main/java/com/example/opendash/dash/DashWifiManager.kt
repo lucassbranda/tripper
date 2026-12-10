@@ -222,7 +222,7 @@ class DashWifiManager(
                 _state.value = WifiState(
                     status = WifiConnStatus.ERROR,
                     ssid   = pendingSsid,
-                    error  = "Could not connect to '$pendingSsid' — network not found or wrong password",
+                    error  = "Falha ou tempo esgotado na conexão Wi-Fi com '$pendingSsid'. Verifique se o painel está ligado, a senha e a solicitação do Android.",
                 )
                 // Don't auto-retry onUnavailable; user must try again
                 wantConnected = false
