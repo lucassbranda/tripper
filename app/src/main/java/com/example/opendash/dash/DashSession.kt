@@ -40,6 +40,9 @@ class DashSession(private val scope: CoroutineScope) {
     var onButton: ((Byte) -> Unit)? = null
     var onError:  ((String) -> Unit)? = null
     var onTelemetrySample: ((Int, Int, ByteArray) -> Unit)? = null
+    // Read-only count of existing decoded-frame notifications; no wire changes.
+    private val decodedCount = java.util.concurrent.atomic.AtomicLong(0)
+    val decodedFrames: Long get() = decodedCount.get()
 
     @Volatile var destinationName: String = "OpenDash"
 
@@ -300,6 +303,7 @@ class DashSession(private val scope: CoroutineScope) {
                 tlv.value.firstOrNull()?.toInt() == 0x55
             ) {
                 sock.send(DashCommands.frameDecodedIdr())
+                decodedCount.incrementAndGet()
                 continue
             }
             // ── 09 04 55: P-frame decoded → q3c.K2 ──
@@ -307,6 +311,7 @@ class DashSession(private val scope: CoroutineScope) {
                 tlv.value.firstOrNull()?.toInt() == 0x55
             ) {
                 sock.send(DashCommands.frameDecodedP())
+                decodedCount.incrementAndGet()
                 continue
             }
             // ── 09 00: button / joystick event → echo ack + notify UI ──

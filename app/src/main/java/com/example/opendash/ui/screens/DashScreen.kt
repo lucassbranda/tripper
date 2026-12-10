@@ -255,7 +255,11 @@ fun DashScreen(vm: DashViewModel = viewModel()) {
             }
         }
 
-        if (streaming) Text("FPS codificado: %.1f / 4 | Zoom: %d".format(ui.effectiveFps, ui.mapZoom), color = TextMid, fontSize = 12.sp)
+        if (streaming) {
+            Text("FPS alvo: ${ui.targetFps} / ${ui.activeFps} | Zoom: ${ui.mapZoom}", color = TextMid, fontSize = 12.sp)
+            Text("Codificado: %.1f | Confirmado: %.1f FPS".format(ui.effectiveFps, ui.decodedFps), color = TextMid, fontSize = 12.sp)
+            ui.fpsNotice?.let { Text(it, color = Warn, fontSize = 12.sp) }
+        }
         if (ui.recalculating) Text("Recalculando rota…", color = Gold, fontSize = 13.sp)
         ui.lastButton?.let { Text("Joystick: $it", color = TextMid, fontSize = 11.sp) }
 

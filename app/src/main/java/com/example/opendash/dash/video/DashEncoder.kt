@@ -11,7 +11,7 @@ import com.example.opendash.util.DebugLog
 
 /**
  * MediaCodec H.264 encoder for the Tripper Dash stream:
- *   526 x 300, 2-4 fps, ~200 kbps, Baseline L4.1, 1-second IDR interval.
+ *   526 x 300, adaptive 2-30 fps (experimental above 4), Baseline L4.1, 1-second IDR interval.
  *
  * [FPS] is the maximum encoder hint. The frame loop feeds 4 fps while moving and
  * throttles to 2 fps when stopped, matching the stable RE projection envelope.
@@ -25,7 +25,10 @@ import com.example.opendash.util.DebugLog
  *
  * @param onEncodedData  called with (annexBBytes, isKeyFrame) for each output buffer.
  */
-class DashEncoder(private val onEncodedData: (ByteArray, Boolean) -> Unit) {
+class DashEncoder(
+    private val onEncodedData: (ByteArray, Boolean) -> Unit,
+    private val mode: FrameRateMode = FrameRateMode.COMPATIBILITY,
+) {
     companion object {
         const val WIDTH   = 526
         const val HEIGHT  = 300
@@ -43,8 +46,8 @@ class DashEncoder(private val onEncodedData: (ByteArray, Boolean) -> Unit) {
         val format = MediaFormat.createVideoFormat(MIME, WIDTH, HEIGHT).apply {
             setInteger(MediaFormat.KEY_COLOR_FORMAT,
                 MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
-            setInteger(MediaFormat.KEY_BIT_RATE, BITRATE)
-            setInteger(MediaFormat.KEY_FRAME_RATE, FPS)
+            setInteger(MediaFormat.KEY_BIT_RATE, mode.bitrate)
+            setInteger(MediaFormat.KEY_FRAME_RATE, mode.maxFps)
             setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
             setInteger(MediaFormat.KEY_PROFILE,
                 MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline)
@@ -54,12 +57,17 @@ class DashEncoder(private val onEncodedData: (ByteArray, Boolean) -> Unit) {
         // Prefer an explicit HARDWARE AVC encoder — a software fallback runs the
         // CPU hot, which is exactly what this whole project exists to avoid.
         val name = selectHardwareEncoder(format)
-        codec = (if (name != null) MediaCodec.createByCodecName(name)
-                 else MediaCodec.createEncoderByType(MIME)).also { c ->
+        if (mode != FrameRateMode.COMPATIBILITY && name == null) error("Hardware encoder unavailable for selected FPS")
+        val c = if (name != null) MediaCodec.createByCodecName(name) else MediaCodec.createEncoderByType(MIME)
+        codec = c
+        try {
             DebugLog.i(TAG) { "Encoder: ${c.name}" }
             c.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
             inputSurface = c.createInputSurface()
             c.start()
+        } catch (e: Exception) {
+            release()
+            throw e
         }
     }
 
@@ -71,11 +79,14 @@ class DashEncoder(private val onEncodedData: (ByteArray, Boolean) -> Unit) {
             for (info in list.codecInfos) {
                 if (!info.isEncoder) continue
                 if (!info.supportedTypes.any { it.equals(MIME, true) }) continue
-                if (info.isHardwareAccelerated && !info.isSoftwareOnly) {
+                if (info.isHardwareAccelerated && !info.isSoftwareOnly &&
+                    runCatching { info.getCapabilitiesForType(MIME).isFormatSupported(format) }.getOrDefault(false)) {
                     return info.name
                 }
             }
         }
+        // Avoid hot software encoding for experimental rates.
+        if (mode != FrameRateMode.COMPATIBILITY) return null
         // Fallback: the OS-preferred encoder for this format.
         return runCatching { list.findEncoderForFormat(format) }.getOrNull()
     }

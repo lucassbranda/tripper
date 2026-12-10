@@ -26,6 +26,8 @@ import com.example.opendash.dash.nav.Route
 import com.example.opendash.dash.nav.Router
 import com.example.opendash.dash.protocol.DashCommands
 import com.example.opendash.dash.video.DashEncoder
+import com.example.opendash.dash.video.FrameRateMode
+import com.example.opendash.dash.video.FrameRatePolicy
 import com.example.opendash.dash.video.DashIdleRenderer
 import com.example.opendash.dash.video.NalProcessor
 import com.example.opendash.dash.video.RtpPacketizer
@@ -46,6 +48,11 @@ data class DashUiState(
     val stage: ConnStage = ConnStage.OFFLINE,
     val frameCount: Int = 0,
     val effectiveFps: Float = 0f,
+    val decodedFps: Float = 0f,
+    val requestedFps: Int = 4,
+    val activeFps: Int = 0,
+    val targetFps: Int = 0,
+    val fpsNotice: String? = null,
     val recalculating: Boolean = false,
     val telemetryCapture: Boolean = false,
     val telemetrySamples: Int = 0,
@@ -84,7 +91,9 @@ data class DashUiState(
 )
 
 class DashViewModel(app: Application) : AndroidViewModel(app) {
-    private val _ui = MutableStateFlow(DashUiState())
+    private val fpsPreferences = app.getSharedPreferences("navigation_performance", android.content.Context.MODE_PRIVATE)
+    @Volatile private var selectedMode = FrameRateMode.fromFps(fpsPreferences.getInt("max_fps", 4))
+    private val _ui = MutableStateFlow(DashUiState(requestedFps = selectedMode.maxFps))
     val ui = _ui.asStateFlow()
 
     private val session     = DashSession(viewModelScope)
@@ -696,6 +705,12 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
 
     // ── Video + nav loop ────────────────────────────────────────────────────
 
+    fun setMaxFps(fps: Int) {
+        selectedMode = FrameRateMode.fromFps(fps)
+        fpsPreferences.edit().putInt("max_fps", selectedMode.maxFps).apply()
+        _ui.update { it.copy(requestedFps = selectedMode.maxFps) }
+    }
+
     private fun startStream() {
         val packetizer = RtpPacketizer { rtpPkt -> session.sendRtp(rtpPkt) }
         val nalProc    = NalProcessor { nal, _ ->
@@ -710,7 +725,23 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
             _ui.update { it.copy(frameCount = it.frameCount + 1) }
         }
         encoder?.release()
-        encoder = DashEncoder(onEncoded).also { it.prepare() }
+        var activeMode = selectedMode
+        fun prepareMode(mode: FrameRateMode): DashEncoder = DashEncoder(onEncoded, mode).also { it.prepare() }
+        encoder = try {
+            prepareMode(activeMode)
+        } catch (e: Exception) {
+            DebugLog.e("DashViewModel", { "Requested frame rate unavailable" }, e)
+            activeMode = FrameRateMode.COMPATIBILITY
+            runCatching { prepareMode(activeMode) }.getOrNull()
+        }
+        if (encoder == null) {
+            disconnect()
+            _ui.update { it.copy(errorMessage = "Não foi possível iniciar o codificador de vídeo.") }
+            return
+        }
+        _ui.update { it.copy(activeFps = activeMode.maxFps, targetFps = 2,
+            effectiveFps = 0f, decodedFps = 0f,
+            fpsNotice = if (activeMode != selectedMode) "Modo não suportado pelo codificador; usando 4 FPS." else null) }
 
         frameBitmap = Bitmap.createBitmap(DashEncoder.WIDTH, DashEncoder.HEIGHT, Bitmap.Config.ARGB_8888)
         lastSignature = ""
@@ -726,6 +757,8 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
             var failures = 0
             var fpsAt = android.os.SystemClock.elapsedRealtime()
             var fpsCount = 0
+            var decodedAt = session.decodedFrames
+            var lowAckWindows = 0
             // The loop must NEVER die silently: the session's heartbeats keep the dash
             // connected, so a dead frame loop = frozen map with the connection "up".
             while (isActive && session.state.value == DashState.STREAMING) {
@@ -756,7 +789,9 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
                         // stream recovers. The fresh encoder re-emits SPS/PPS, which the
                         // NAL processor bundles into the next IDR for the dash decoder.
                         runCatching { encoder?.release() }
-                        encoder = runCatching { DashEncoder(onEncoded).also { it.prepare() } }
+                        activeMode = FrameRateMode.COMPATIBILITY
+                        _ui.update { it.copy(activeFps = 4, fpsNotice = "Falha no vídeo; retornando para 4 FPS.") }
+                        encoder = runCatching { prepareMode(activeMode) }
                             .onFailure { DebugLog.e("DashViewModel", { "Encoder rebuild failed" }, it) }
                             .getOrNull()
                         lastSignature = "" // force a full redraw on the next tick
@@ -767,12 +802,24 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
                 val now = android.os.SystemClock.elapsedRealtime()
                 if (now - fpsAt >= 2_000L) {
                     val count = encodedFrames.get()
-                    val fps = (count - fpsCount) * 1000f / (now - fpsAt)
-                    fpsCount = count; fpsAt = now
-                    _ui.update { it.copy(effectiveFps = fps, telemetrySamples = telemetry.count, telemetryCapture = telemetry.active) }
+                    val elapsed = now - fpsAt
+                    val fps = (count - fpsCount) * 1000f / elapsed
+                    val decoded = session.decodedFrames
+                    val confirmed = (decoded - decodedAt) * 1000f / elapsed
+                    fpsCount = count; fpsAt = now; decodedAt = decoded
+                    val fastWindow = _ui.value.targetFps > 4
+                    lowAckWindows = if (activeMode.maxFps > 4 && fastWindow && fps >= 4f && confirmed < fps * 0.45f) lowAckWindows + 1 else 0
+                    if (lowAckWindows >= 3) {
+                        // Reduce feed rate without altering control packets or restarting the dash session.
+                        activeMode = FrameRateMode.COMPATIBILITY
+                        _ui.update { it.copy(activeFps = 4, fpsNotice = "Painel não confirmou quadros suficientes; limite reduzido a 4 FPS.") }
+                        lowAckWindows = 0
+                    }
+                    _ui.update { it.copy(effectiveFps = fps, decodedFps = confirmed, telemetrySamples = telemetry.count, telemetryCapture = telemetry.active) }
                 }
                 val fast = camMoving || now < interactionUntil
-                val target = if (fast && _ui.value.thermal !in listOf("Hot", "Throttling")) FPS_MOVING else FPS_IDLE
+                val target = FrameRatePolicy.target(activeMode, fast, _ui.value.thermal)
+                if (target != _ui.value.targetFps) _ui.update { it.copy(targetFps = target) }
                 // Deadline pacing: rendering time is part of the frame interval.
                 delay((1000L / target - (now - frameStart)).coerceAtLeast(1L))
             }
@@ -1254,7 +1301,7 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
         telemetry.stop()
         navigationGeneration++
         initialRouteJob?.cancel(); rerouteJob?.cancel(); rerouting = false
-        _ui.update { it.copy(recalculating = false, telemetryCapture = false, effectiveFps = 0f) }
+        _ui.update { it.copy(recalculating = false, telemetryCapture = false, effectiveFps = 0f, decodedFps = 0f, activeFps = 0, targetFps = 0, fpsNotice = null) }
         streamJob?.cancel(); streamJob = null
         stopMediaForwarding()
         encoder?.release(); encoder = null

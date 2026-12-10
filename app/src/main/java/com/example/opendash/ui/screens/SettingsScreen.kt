@@ -114,6 +114,37 @@ fun SettingsScreen(
             OpenDashBtn("Alterar orientação", onClick = { dashViewModel.toggleHeadingUp() }, variant = BtnVariant.Secondary, modifier = Modifier.fillMaxWidth())
             Text("Mapa contínuo, inclusive sem rota. A transmissão funciona com a tela do celular desligada.", color = TextMid, fontSize = 13.sp)
         }
+        SectionLabel("Fluidez do mapa (FPS)")
+        SettingsGroup(padding = 14.dp) {
+            Text("Escolha o limite de quadros por segundo. O modo é salvo e aplicado na próxima conexão.", color = TextMid, fontSize = 13.sp)
+            val options = listOf(
+                4 to "Compatibilidade",
+                8 to "Econômico",
+                15 to "Equilibrado",
+                30 to "Fluido",
+            )
+            options.forEach { (fps, name) ->
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.fillMaxWidth().clickable { dashViewModel.setMaxFps(fps) }.padding(vertical = 8.dp),
+                ) {
+                    androidx.compose.material3.RadioButton(selected = dash.requestedFps == fps,
+                        onClick = { dashViewModel.setMaxFps(fps) })
+                    Column(Modifier.weight(1f)) {
+                        Text("$name • até $fps FPS", color = TextHi, fontSize = 15.sp)
+                        if (fps > 4) Text("Experimental", color = TextMid, fontSize = 11.sp)
+                    }
+                }
+            }
+            Text("Parado: 2 FPS. Com aquecimento: limite automático de 8 ou 4 FPS.", color = TextMid, fontSize = 12.sp)
+            if (dash.activeFps > 0) {
+                Text("Limite ativo: ${dash.activeFps} FPS • alvo atual: ${dash.targetFps} FPS", color = TextHi, fontSize = 13.sp)
+                Text("Codificado: %.1f • confirmado pelo painel: %.1f FPS".format(dash.effectiveFps, dash.decodedFps), color = TextMid, fontSize = 12.sp)
+                if (dash.activeFps != dash.requestedFps) Text("Desconecte e reconecte com a moto parada para aplicar a seleção.", color = Gold, fontSize = 12.sp)
+            }
+            dash.fpsNotice?.let { Text(it, color = Warn, fontSize = 12.sp) }
+            Text("Se houver travamentos, selecione 4 FPS e reconecte. Taxas superiores ainda precisam de teste no Tripper.", color = TextMid, fontSize = 12.sp)
+        }
         SectionLabel("Instruções de voz")
         SettingsGroup(padding = 14.dp) {
             OpenDashSegmented(listOf("Off", "Chime", "Full TTS"), voice, {
