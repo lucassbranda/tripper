@@ -112,21 +112,12 @@ fun SettingsScreen(
         SettingsGroup(padding = 14.dp) {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f)) {
-                    Text("Respeitar modo nativo", color = TextHi, fontSize = 15.sp)
-                    Text("Experimental: responde à alternância analógico/digital do painel. A projeção pode ser pausada; o GPS continua.", color = TextMid, fontSize = 12.sp)
+                    Text("Mapa reduzido (experimental)", color = TextHi, fontSize = 15.sp)
+                    Text("Imagem central com faixa superior livre de mapa. O vídeo continua ativo. Não garante exibição do RPM nativo.", color = TextMid, fontSize = 12.sp)
                 }
-                Switch(checked = dash.nativeModeEnabled, onCheckedChange = { dashViewModel.setNativeModeEnabled(it) })
+                Switch(checked = dash.reducedMap, onCheckedChange = { dashViewModel.setReducedMap(it) })
             }
-            Text("Aplica na próxima conexão. Se o mapa não voltar, desative e reconecte com a moto parada.", color = TextMid, fontSize = 12.sp)
-            Text("Último modo informado: ${dash.nativeDisplayMode}", color = TextHi, fontSize = 13.sp)
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                Column(Modifier.weight(1f)) {
-                    Text("Painel nativo sem vídeo", color = TextHi, fontSize = 15.sp)
-                    Text("Teste com a moto já conectada e parada: suspende somente o vídeo; o GPS e a conexão continuam.", color = TextMid, fontSize = 12.sp)
-                }
-                Switch(checked = dash.nativeOnly, enabled = conn == ConnectionState.Connected, onCheckedChange = { dashViewModel.setNativeOnly(it) })
-            }
-            Text("Conecte normalmente primeiro. Ative após o mapa aparecer. Desative para retomar o mapa sem reconectar.", color = TextMid, fontSize = 12.sp)
+            Text("Último modo informado: ${dash.nativeDisplayMode}", color = TextMid, fontSize = 12.sp)
         }
         SectionLabel("Busca e mapas gratuitos")
         SettingsGroup(padding = 14.dp) {
@@ -141,7 +132,7 @@ fun SettingsScreen(
         }
         SectionLabel("Fluidez do mapa (FPS)")
         SettingsGroup(padding = 14.dp) {
-            Text("Escolha o limite de quadros por segundo. O modo é salvo e aplicado na próxima conexão.", color = TextMid, fontSize = 13.sp)
+            Text("Perfil estável durante o movimento. Recomenda-se 8 FPS; altere com a moto parada e reconecte.", color = TextMid, fontSize = 13.sp)
             val options = listOf(
                 4 to "Compatibilidade",
                 5 to "Referência oficial",
@@ -162,7 +153,7 @@ fun SettingsScreen(
                     }
                 }
             }
-            Text("Parado: 2 FPS. Com aquecimento: limite automático de 8 ou 4 FPS.", color = TextMid, fontSize = 12.sp)
+            Text("Após 4 s parado: 2 FPS. Com aquecimento: limite automático de 8 ou 4 FPS.", color = TextMid, fontSize = 12.sp)
             if (dash.activeFps > 0) {
                 Text("Limite ativo: ${dash.activeFps} FPS • alvo atual: ${dash.targetFps} FPS", color = TextHi, fontSize = 13.sp)
                 Text("Codificado: %.1f • confirmado pelo painel: %.1f FPS".format(dash.effectiveFps, dash.decodedFps), color = TextMid, fontSize = 12.sp)

@@ -51,6 +51,8 @@ data class DashUiState(
     val decodedFps: Float = 0f,
     val navigationNotice: String? = null,
     val frameWorkMs: Float = 0f,
+    val worstFrameMs: Long = 0L,
+    val reducedMap: Boolean = false,
     val gpsAgeMs: Long? = null,
     val requestedFps: Int = 4,
     val activeFps: Int = 0,
@@ -97,9 +99,9 @@ data class DashUiState(
 
 class DashViewModel(app: Application) : AndroidViewModel(app) {
     private val fpsPreferences = app.getSharedPreferences("navigation_performance", android.content.Context.MODE_PRIVATE)
-    @Volatile private var selectedMode = FrameRateMode.fromFps(fpsPreferences.getInt("max_fps", 8))
+    @Volatile private var selectedMode = FrameRateMode.fromFps(fpsPreferences.getInt("stable_max_fps", 8))
     private val _ui = MutableStateFlow(DashUiState(requestedFps = selectedMode.maxFps,
-        nativeModeEnabled = fpsPreferences.getBoolean("native_mode", false), nativeOnly = false))
+        nativeModeEnabled = false, nativeOnly = false, reducedMap = fpsPreferences.getBoolean("reduced_map", false)))
     val ui = _ui.asStateFlow()
 
     private val session     = DashSession(viewModelScope)
@@ -118,7 +120,6 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
     private val mediaInfo = MediaInfoProvider(app)
     private val callController = CallController(app)
 
-    private var encoder: DashEncoder? = null
     private var streamJob: Job? = null
     private var mediaObserveJob: Job? = null
 
@@ -182,9 +183,8 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
     @Volatile private var matchedLng: Double? = null
 
     // Frame cache (avoid the expensive redraw when nothing changed)
-    private var frameBitmap: Bitmap? = null
-    private var lastSignature = ""
-    private var lastRedrawAt = 0L
+    private var lastPhoneUpdate = 0L
+    private var preparedFrame: MapRenderer.Frame? = null
     @Volatile private var interactionUntil = 0L
     private var rerouteJob: Job? = null
     @Volatile private var navigationGeneration = 0L
@@ -309,7 +309,7 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
     fun connect() {
         if (_ui.value.stage == ConnStage.STREAMING || _ui.value.stage == ConnStage.AUTH || _ui.value.stage == ConnStage.WIFI) return
         userWantsConnection = true
-        session.respectNativeMode = _ui.value.nativeModeEnabled
+        session.respectNativeMode = false
         _ui.update { it.copy(nativeOnly = false, errorMessage = null) }
         DashKeepAliveService.start(getApplication())
         location.start()
@@ -526,7 +526,6 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
 
     private fun invalidateWallpaperFrame() {
         wallpaperFrameRevision++
-        lastSignature = ""
         lastRedrawAt = 0L
         camMoving = true
     }
@@ -612,7 +611,6 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
         panX = 0f; panY = 0f; followMode = true
         smoothEtaSec = 0.0; etaArrivalMs = 0L
         voice.resetTrip()
-        lastSignature = ""   // force a redraw with no route line
         _ui.value = _ui.value.copy(
             destinationName = null,
             hasRoute = false,
@@ -687,163 +685,141 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
 
     // ── Video + nav loop ────────────────────────────────────────────────────
 
-    fun setNativeOnly(enabled: Boolean) {
-        if (_ui.value.stage != ConnStage.STREAMING) return
-        viewModelScope.launch(Dispatchers.IO) {
-            val accepted = session.setNativeOnlyLive(enabled)
-            _ui.update {
-                if (accepted) it.copy(nativeOnly = enabled, errorMessage = null)
-                else it.copy(errorMessage = "O mapa ainda está iniciando. Tente novamente com a moto parada.")
-            }
-        }
-    }
-
-    fun setNativeModeEnabled(enabled: Boolean) {
-        fpsPreferences.edit().putBoolean("native_mode", enabled).apply()
-        _ui.update { it.copy(nativeModeEnabled = enabled) }
-        // The saved profile is applied at the next explicit connection.
+    fun setReducedMap(enabled: Boolean) {
+        fpsPreferences.edit().putBoolean("reduced_map", enabled).apply()
+        _ui.update { it.copy(reducedMap = enabled) }
     }
 
     fun setMaxFps(fps: Int) {
         selectedMode = FrameRateMode.fromFps(fps)
-        fpsPreferences.edit().putInt("max_fps", selectedMode.maxFps).apply()
+        fpsPreferences.edit().putInt("stable_max_fps", selectedMode.maxFps).apply()
         _ui.update { it.copy(requestedFps = selectedMode.maxFps) }
     }
 
     private fun startStream() {
-        val packetizer = RtpPacketizer { rtpPkt -> session.sendRtp(rtpPkt) }
-        val nalProc    = NalProcessor { nal, _ ->
-            packetizer.packetize(nal, endOfAU = true, wallClockMs = System.currentTimeMillis())
-        }
-        encodedFrames.set(0)
-        val onEncoded: (ByteArray, Boolean) -> Unit = { annexB, _ ->
-            nalProc.process(annexB)
-            encodedFrames.incrementAndGet()
-            // Atomic update: this runs on the encoder's callback thread, concurrent with the
-            // frame loop's _ui writes — a plain copy() read-modify-write would drop updates.
-            // Counters are published in diagnostic windows below.
-        }
-        encoder?.release()
-        var activeMode = selectedMode
-        fun prepareMode(mode: FrameRateMode): DashEncoder = DashEncoder(onEncoded, mode).also { it.prepare() }
-        encoder = try {
-            prepareMode(activeMode)
-        } catch (e: Exception) {
-            DebugLog.e("DashViewModel", { "Requested frame rate unavailable" }, e)
-            activeMode = FrameRateMode.COMPATIBILITY
-            runCatching { prepareMode(activeMode) }.getOrNull()
-        }
-        if (encoder == null) {
-            disconnect()
-            _ui.update { it.copy(errorMessage = "Não foi possível iniciar o codificador de vídeo.") }
-            return
-        }
-        _ui.update { it.copy(activeFps = activeMode.maxFps, targetFps = 2,
-            effectiveFps = 0f, decodedFps = 0f,
-            fpsNotice = if (activeMode != selectedMode) "Modo não suportado pelo codificador; usando 4 FPS." else null) }
-
-        frameBitmap = Bitmap.createBitmap(DashEncoder.WIDTH, DashEncoder.HEIGHT, Bitmap.Config.ARGB_8888)
-        lastSignature = ""
-        // Fresh camera so it snaps to the first fix instead of gliding from a stale spot.
-        camInit = false; lastTickNs = 0L; lastFixTime = 0L; motion.reset(); lastTravelHeading = 0f
-
-        session.startStreaming()
-        // Map-only edition: do not subscribe to media or call notifications.
-        if (route != null) location.location.value?.let { tiles.prefetch(it.latitude, it.longitude) }
-
+        val previous = streamJob
+        previous?.cancel()
         streamJob = viewModelScope.launch(Dispatchers.Default) {
-            var lastPrefetch = 0L
-            var failures = 0
-            var fpsAt = android.os.SystemClock.elapsedRealtime()
-            var fpsCount = 0
-            var decodedAt = session.decodedFrames
-            var lowAckWindows = 0
-            var workTotal = 0L; var workCount = 0
-            var lastProjectionRevision = session.projectionRevision
-            // The loop must NEVER die silently: the session's heartbeats keep the dash
-            // connected, so a dead frame loop = frozen map with the connection "up".
-            while (isActive && session.state.value == DashState.STREAMING) {
-                val frameStart = android.os.SystemClock.elapsedRealtime()
-                try {
-                    val paused = session.projectionPaused || session.nativeOnly
-                    val revision = session.projectionRevision
-                    if (revision != lastProjectionRevision) {
-                        lastProjectionRevision = revision
-                        lowAckWindows = 0
-                        if (!paused) {
-                            lastSignature = ""
-                            // Recreate on resume if the hardware cannot request an IDR.
-                            if (encoder == null || runCatching { encoder?.requestSyncFrame() }.isFailure) {
-                                encoder?.release()
-                                encoder = prepareMode(activeMode)
-                            }
+            previous?.join()
+            ensureActive()
+            if (session.state.value != DashState.READY) return@launch
+            val packetizer = RtpPacketizer { rtpPkt -> session.sendRtp(rtpPkt) }
+            val nalProc = NalProcessor { nal, _ ->
+                packetizer.packetize(nal, endOfAU = true, wallClockMs = System.currentTimeMillis())
+            }
+            encodedFrames.set(0)
+            val onEncoded: (ByteArray, Boolean) -> Unit = { bytes, _ ->
+                nalProc.process(bytes)
+                encodedFrames.incrementAndGet()
+            }
+            var activeMode = selectedMode
+            fun prepare(mode: FrameRateMode) = DashEncoder(onEncoded, mode).also { it.prepare() }
+            var enc: DashEncoder? = null
+            try {
+                enc = try { prepare(activeMode) } catch (e: Exception) {
+                    activeMode = FrameRateMode.COMPATIBILITY
+                    prepare(activeMode)
+                }
+                ensureActive()
+                if (session.state.value != DashState.READY) return@launch
+                var pacer = com.example.opendash.dash.video.StableFramePacer(activeMode)
+                camInit = false; lastTickNs = 0L; lastFixTime = 0L
+                motion.reset(); lastTravelHeading = 0f; lastPhoneUpdate = 0L
+                _ui.update { it.copy(activeFps = activeMode.maxFps, targetFps = activeMode.maxFps,
+                    frameCount = 0, effectiveFps = 0f, decodedFps = 0f, worstFrameMs = 0L,
+                    fpsNotice = if (activeMode != selectedMode) "Codificador: perfil de compatibilidade." else null) }
+                session.startStreaming()
+                var fpsAt = android.os.SystemClock.elapsedRealtime()
+                var fpsCount = 0
+                var decodedAt = session.decodedFrames
+                var lowAckWindows = 0
+                var workTotal = 0L; var workCount = 0; var worstWork = 0L
+                var lastProjectionRevision = session.projectionRevision
+                var lastRecovery = 0L
+                var failures = 0
+                var lastReduced = _ui.value.reducedMap
+                while (isActive && session.state.value == DashState.STREAMING) {
+                    val start = android.os.SystemClock.elapsedRealtime()
+                    try {
+                        val video = enc ?: error("Codificador indisponível")
+                        // Empty ready outputs first, never wait synchronously for a new buffer.
+                        video.drain()
+                        val reduced = _ui.value.reducedMap
+                        if (lastProjectionRevision != session.projectionRevision || reduced != lastReduced) {
+                            lastProjectionRevision = session.projectionRevision; lastReduced = reduced
+                            runCatching { video.requestSyncFrame() }
+                            lowAckWindows = 0
+                        }
+                        tick(render = true)
+                        val frame = preparedFrame
+                        video.renderFrame { canvas -> drawProjection(canvas, frame, reduced) }
+                        video.drain()
+                        failures = 0
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        failures++
+                        DebugLog.e("DashViewModel", { "Falha de quadro #$failures" }, e)
+                        if (failures >= 3) {
+                            enc?.release(); enc = null
+                            activeMode = FrameRateMode.COMPATIBILITY
+                            pacer = com.example.opendash.dash.video.StableFramePacer(activeMode)
+                            enc = prepare(activeMode)
+                            _ui.update { it.copy(activeFps = 4, fpsNotice = "Vídeo recuperado em 4 FPS.") }
+                            failures = 0
                         }
                     }
-                    val modeLabel = when (session.nativeDisplayMode) {
-                        com.example.opendash.dash.protocol.NativeDisplayMode.ANALOG -> "Analógico"
-                        com.example.opendash.dash.protocol.NativeDisplayMode.DIGITAL -> "Digital"
-                        else -> "Desconhecido"
+                    val now = android.os.SystemClock.elapsedRealtime()
+                    val work = (now-start).coerceAtLeast(0L)
+                    workTotal += work; workCount++; worstWork = maxOf(worstWork, work)
+                    if (now - fpsAt >= 2000L) {
+                        val count = encodedFrames.get()
+                        val elapsed = now-fpsAt
+                        val fps = (count-fpsCount)*1000f/elapsed
+                        val decoded = session.decodedFrames
+                        val confirmed = (decoded-decodedAt)*1000f/elapsed
+                        val target = _ui.value.targetFps
+                        // Acks are an imperfect proxy for panel display; only react to a sustained severe deficit.
+                        lowAckWindows = if (target > 5 && fps >= 4 && confirmed < fps * 0.25f) lowAckWindows+1 else 0
+                        if (lowAckWindows >= 3 && now-lastRecovery > 15000L) {
+                            val lower = FrameRatePolicy.lower(activeMode)
+                            if (lower != activeMode) {
+                                enc?.release(); enc = null
+                                activeMode = lower
+                                enc = prepare(activeMode)
+                                pacer = com.example.opendash.dash.video.StableFramePacer(activeMode)
+                                _ui.update { it.copy(activeFps = activeMode.maxFps, fpsNotice = "Perfil ajustado após baixa confirmação sustentada.") }
+                            }
+                            lastRecovery = now
+                            lowAckWindows = 0
+                        }
+                        if (fps < 0.5f && now-lastRecovery > 15000L) {
+                            runCatching { enc?.requestSyncFrame() }
+                            lastRecovery = now
+                        }
+                        val modeLabel = when (session.nativeDisplayMode) {
+                            com.example.opendash.dash.protocol.NativeDisplayMode.ANALOG -> "Analógico"
+                            com.example.opendash.dash.protocol.NativeDisplayMode.DIGITAL -> "Digital"
+                            else -> "Desconhecido"
+                        }
+                        _ui.update { it.copy(effectiveFps = fps, decodedFps = confirmed, frameCount = count,
+                            frameWorkMs = workTotal.toFloat()/workCount.coerceAtLeast(1), worstFrameMs = worstWork,
+                            nativeDisplayMode = modeLabel, projectionPaused = false) }
+                        fpsAt = now; fpsCount = count; decodedAt = decoded
+                        workTotal = 0; workCount = 0; worstWork = 0L
                     }
-                    _ui.update { it.copy(projectionPaused = paused, nativeDisplayMode = modeLabel, nativeOnly = session.nativeOnly) }
-                    tick(render = !paused)
-                    val bmp = frameBitmap
-                    val enc = encoder
-                    if (!paused && bmp != null && enc != null) {
-                        enc.renderFrame { canvas -> canvas.drawBitmap(bmp, 0f, 0f, null) }
-                        enc.drain()
-                    }
-                    failures = 0
-                    // Warm the tile cache ahead of the rider every ~20 s.
-                    val now = System.currentTimeMillis()
-                    if (!session.projectionPaused && route != null && now - lastPrefetch > 60_000) {
-                        lastPrefetch = now
-                        location.location.value?.let { tiles.prefetch(it.latitude, it.longitude) }
-                    }
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Exception) {
-                    failures++
-                    DebugLog.e("DashViewModel", { "Frame loop error #$failures" }, e)
-                    if (failures >= 3 && !session.nativeOnly) {
-                        // MediaCodec is in an error state — rebuild the encoder so the
-                        // stream recovers. The fresh encoder re-emits SPS/PPS, which the
-                        // NAL processor bundles into the next IDR for the dash decoder.
-                        runCatching { encoder?.release() }
-                        activeMode = FrameRateMode.COMPATIBILITY
-                        _ui.update { it.copy(activeFps = 4, fpsNotice = "Falha no vídeo; retornando para 4 FPS.") }
-                        encoder = runCatching { prepareMode(activeMode) }
-                            .onFailure { DebugLog.e("DashViewModel", { "Encoder rebuild failed" }, it) }
-                            .getOrNull()
-                        lastSignature = "" // force a full redraw on the next tick
-                        failures = 0
-                    }
+                    val target = pacer.target(now, camMoving || now < interactionUntil, _ui.value.thermal)
+                    if (_ui.value.targetFps != target) _ui.update { it.copy(targetFps = target) }
+                    delay(com.example.opendash.dash.video.StableFramePacer.nextDelay(start, now, target))
                 }
-                // Dynamic pacing: buttery while moving, throttled when stopped (power).
-                val now = android.os.SystemClock.elapsedRealtime()
-                workTotal += (now-frameStart).coerceAtLeast(0L); workCount++
-                if (now - fpsAt >= 2_000L) {
-                    val count = encodedFrames.get()
-                    val elapsed = now - fpsAt
-                    val fps = (count - fpsCount) * 1000f / elapsed
-                    val decoded = session.decodedFrames
-                    val confirmed = (decoded - decodedAt) * 1000f / elapsed
-                    fpsCount = count; fpsAt = now; decodedAt = decoded
-                    val fastWindow = !session.projectionPaused && _ui.value.targetFps > 4
-                    lowAckWindows = if (activeMode.maxFps > 4 && fastWindow && fps >= 4f && confirmed < fps * 0.45f) lowAckWindows + 1 else 0
-                    if (lowAckWindows >= 3) {
-                        // Reduce feed rate without altering control packets or restarting the dash session.
-                        activeMode = FrameRatePolicy.lower(activeMode)
-                        _ui.update { it.copy(activeFps = activeMode.maxFps, fpsNotice = "Limite de envio reduzido a ${activeMode.maxFps} FPS por baixas confirmações do painel.") }
-                        lowAckWindows = 0
-                    }
-                    _ui.update { it.copy(effectiveFps = fps, decodedFps = confirmed, frameCount = count, frameWorkMs = workTotal.toFloat()/workCount.coerceAtLeast(1)) }
-                    workTotal = 0L; workCount = 0
-                }
-                val fast = camMoving || now < interactionUntil
-                val target = if (session.projectionPaused) 0 else FrameRatePolicy.target(activeMode, fast, _ui.value.thermal)
-                if (target != _ui.value.targetFps) _ui.update { it.copy(targetFps = target) }
-                // Deadline pacing: rendering time is part of the frame interval.
-                delay((1000L / target.coerceAtLeast(1) - (now - frameStart)).coerceAtLeast(1L))
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                DebugLog.e("DashViewModel", { "Falha de vídeo" }, e)
+                _ui.update { it.copy(errorMessage = "Falha no vídeo. Reconecte com a moto parada.") }
+                session.disconnect()
+            } finally {
+                enc?.release()
             }
         }
     }
@@ -923,7 +899,7 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
                 val nearEnd = r.destination?.let { GeoPoint.distMeters(GeoPoint(loc.latitude, loc.longitude), it) } ?: Double.MAX_VALUE
                 val freshFix = loc.accuracy <= 25f && (android.os.SystemClock.elapsedRealtime() - fix / 1_000_000L) in 0L..3000L
                 arrivalCount = if (freshFix && ns.remainingM <= 40.0 && minOf(destDistance, nearEnd) <= 30.0) arrivalCount + 1 else 0
-                if (arrivalCount >= 2) { finishNavigation(true); return@synchronized }
+                if (arrivalCount >= 2) { finishNavigation(true); preparedFrame = null; return@synchronized }
             }
         } else if (loc != null && dLat != null && dLng != null) {
             remainingM = GeoPoint.distMeters(
@@ -941,7 +917,10 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
             else -> GpsStatus.GOOD
         }
 
-        // Publish nav figures to the phone UI.
+        // Limit phone recomposition while keeping the off-screen video independent.
+        val phoneNow = android.os.SystemClock.elapsedRealtime()
+        if (phoneNow-lastPhoneUpdate >= 500L) {
+        lastPhoneUpdate = phoneNow
         _ui.update { it.copy(
             hasGps = loc != null,
             gpsStatus = gpsStatus,
@@ -954,6 +933,7 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
             maneuver = null,
             offRoute = offRoute,
         ) }
+        }
 
         val monoNow = android.os.SystemClock.elapsedRealtime()
         if (monoNow - lastThermalCheck >= 2_000L) { updateThermal(); lastThermalCheck = monoNow }
@@ -1003,36 +983,12 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
         val centerLng = if (haveTarget) camLng else 0.0
         val camHeading = if (haveTarget) camHdg else heading
 
-        if (!render) return@synchronized
-        val sig = buildString {
-            if (isIdleWallpaperMode()) {
-                append("idle:${_ui.value.wallpaperPath}")
-                append(_ui.value.wallpaperKind)
-                append(_ui.value.wallpaperFit)
-                append(_ui.value.wallpaperCropX)
-                append(_ui.value.wallpaperCropY)
-                append(_ui.value.wallpaperGalleryIndex)
-                append(wallpaperFrameRevision)
-            } else {
-                append("nav"); append(gpsStatus); append(_ui.value.recalculating)
-                append((loc?.speed?.times(3.6f) ?: 0f).toInt())
-            }
-            // High resolution (6 dp ≈ 0.1 m, 0.1° heading) so every smoothed step redraws
-            // for buttery motion. Safe from standstill jitter because the camera is fed the
-            // SMOOTHED position (which settles and stops), not raw GPS.
-            append((centerLat * 1e6).toLong()); append(":"); append((centerLng * 1e6).toLong()); append(":")
-            append(zoom); append(panX.toInt()); append(panY.toInt())
-            append(if (headingUp) (camHeading * 10).toInt() else 0)
-            append(remainingM?.let { (it / 100).toInt() } ?: -1) // 100 m resolution to avoid jitter
-            append(if (r != null) System.identityHashCode(r) else 0)
-            append(tiles.revision)
-            append(CallInfoProvider.incomingCall.value?.takeIf { it.incoming }?.caller.orEmpty())
-        }
-        val now = System.currentTimeMillis()
-        if (sig != lastSignature || now - lastRedrawAt > FORCE_REDRAW_MS) {
-            lastSignature = sig
-            lastRedrawAt = now
-            redrawFrame(centerLat, centerLng, camHeading, remainingM)
+        if (render) {
+            preparedFrame = MapRenderer.Frame(centerLat = centerLat, centerLng = centerLng, zoom = zoom,
+                panX = panX, panY = panY, headingUp = headingUp && loc != null, heading = camHeading,
+                riderLat = frameRiderLat, riderLng = frameRiderLng, destLat = dLat, destLng = dLng,
+                destName = _ui.value.destinationName, route = r?.geometry ?: emptyList(),
+                gpsWeak = gpsStatus == GpsStatus.WEAK, gpsLost = gpsStatus == GpsStatus.LOST)
         }
     }
 
@@ -1073,73 +1029,23 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    private fun redrawFrame(
-        centerLat: Double, centerLng: Double, heading: Float, remainingM: Double?,
-    ) {
-        val bmp = frameBitmap ?: return
-        val loc = location.location.value
-        if (isIdleWallpaperMode()) {
-            val canvas = Canvas(bmp)
-            idleRenderer.draw(
-                canvas,
-                _ui.value.wallpaperPath,
-                _ui.value.wallpaperKind,
-                _ui.value.wallpaperCropX,
-                _ui.value.wallpaperCropY,
-                _ui.value.wallpaperFit,
-            )
-            drawCallOverlay(canvas, bmp.width, bmp.height)
-            return
-        }
-        // Glanceable ETA — minutes remaining + a stable 12-hour arrival clock. Both come
-        // from the smoothed estimate so they don't flicker every second.
-        val mins = _ui.value.etaMinutes
-        val arriving = mins != null && mins <= 0
-        val etaPrimary = if (mins != null && etaArrivalMs > 0L) when {
-            arriving   -> "Arriving"
-            mins >= 60 -> "${mins / 60}h ${mins % 60}m"
-            else       -> "$mins min"
-        } else null
-        // 12-hour arrival clock; hidden once arriving.
-        val etaSecondary = if (etaPrimary != null && !arriving)
-            java.text.SimpleDateFormat("h:mm a", java.util.Locale.getDefault()).format(java.util.Date(etaArrivalMs))
-        else null
-        val frame = MapRenderer.Frame(
-            centerLat = centerLat,
-            centerLng = centerLng,
-            zoom = zoom,
-            panX = panX,
-            panY = panY,
-            headingUp = headingUp && (loc != null),
-            heading = heading,
-            riderLat = frameRiderLat,
-            riderLng = frameRiderLng,
-            destLat = destLat,
-            destLng = destLng,
-            destName = _ui.value.destinationName,
-            route = route?.geometry ?: emptyList(),
-            maneuverText = null, // turn-by-turn maneuver banner removed
-            remainingText = remainingM?.let { fmtDist(it) },
-            // Top-down (heading-up) nav view. The 3D perspective tilt is DISABLED: warping
-            // flat raster tiles via setPolyToPoly stretches the baked-in map labels and
-            // skews the angle (you can't get true Google-Maps 3D without vector tiles).
-            tilt3d = false,
-            etaPrimary = etaPrimary,
-            etaSecondary = etaSecondary,
-            gpsWeak = gpsStatus == GpsStatus.WEAK,
-            gpsLost = gpsStatus == GpsStatus.LOST,
-        )
-        val canvas = Canvas(bmp)
-        if (!camInit && destLat == null && destLng == null) {
-            canvas.drawColor(android.graphics.Color.rgb(24, 31, 39))
+    private fun drawProjection(canvas: Canvas, frame: MapRenderer.Frame?, reduced: Boolean) {
+        if (frame == null || (frame.riderLat == null && frame.destLat == null)) {
+            canvas.drawColor(android.graphics.Color.rgb(24,31,39))
             dashboardText.color = android.graphics.Color.WHITE
             dashboardText.textSize = 17f
-            canvas.drawText("Aguardando GPS", bmp.width / 2f, bmp.height / 2f, dashboardText)
-        } else {
-            mapRenderer.draw(canvas, frame)
-            drawMapStatus(canvas, bmp.width)
+            canvas.drawText("Aguardando GPS", canvas.width/2f, canvas.height/2f, dashboardText)
+            return
         }
-        drawCallOverlay(canvas, bmp.width, bmp.height)
+        val vp = com.example.opendash.dash.video.ProjectionLayout.viewport(canvas.width, canvas.height, reduced)
+        if (reduced) canvas.drawColor(android.graphics.Color.BLACK)
+        val save = canvas.save()
+        canvas.translate(vp.left,vp.top)
+        canvas.scale(vp.scale,vp.scale)
+        canvas.clipRect(0f,0f,canvas.width.toFloat(),canvas.height.toFloat())
+        mapRenderer.draw(canvas, frame)
+        drawMapStatus(canvas,canvas.width)
+        canvas.restoreToCount(save)
     }
 
     private val dashboardBg = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
@@ -1285,11 +1191,11 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
         navigationGeneration++
         initialRouteJob?.cancel(); rerouteJob?.cancel(); rerouting = false
         _ui.update { it.copy(recalculating = false, effectiveFps = 0f, decodedFps = 0f, activeFps = 0, targetFps = 0, fpsNotice = null, nativeOnly = false, projectionPaused = false, nativeDisplayMode = "Desconhecido") }
-        streamJob?.cancel(); streamJob = null
+        streamJob?.cancel()
         stopMediaForwarding()
-        encoder?.release(); encoder = null
+        // Encoder is owned and released by its stream coroutine, never concurrently here.
+        preparedFrame = null
         idleRenderer.release()
-        frameBitmap?.recycle(); frameBitmap = null
     }
 
     private fun startMediaForwarding() {

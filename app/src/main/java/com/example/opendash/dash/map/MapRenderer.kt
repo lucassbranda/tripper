@@ -52,7 +52,7 @@ class MapRenderer(private val tiles: TileProvider) {
         // Google tiles already carry the right colours/contrast — only a gentle
         // saturation nudge to help against the dash TFT's daylight wash-out. No
         // brightness/contrast tricks (those flattened or clipped the map before).
-        colorFilter = ColorMatrixColorFilter(ColorMatrix().apply { setSaturation(1.2f) })
+        // Native OSM colors: no per-tile color matrix on the GPU.
     }
     private val routeCasing = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.WHITE; style = Paint.Style.STROKE
@@ -100,7 +100,9 @@ class MapRenderer(private val tiles: TileProvider) {
     fun draw(canvas: Canvas, f: Frame) {
         val w = canvas.width
         val h = canvas.height
-        canvas.drawColor(bgColor)
+        // drawColor ignores transforms; a rect respects reduced viewport clipping.
+        dotPaint.color = bgColor
+        canvas.drawRect(0f,0f,w.toFloat(),h.toFloat(),dotPaint)
 
         val rotate = f.headingUp
         val tilt = rotate && f.tilt3d
@@ -230,34 +232,6 @@ class MapRenderer(private val tiles: TileProvider) {
         }
 
         if (rotate) canvas.restore()
-
-        // ── ETA pill (screen-space so it stays upright; bottom-centre safe zone) ──
-        // The dash is round, so it's kept narrow and centred. Shows ETA only (time +
-        // arrival clock) — distance lives on the dash's own widget.
-        f.etaPrimary?.let { primary ->
-            val secondary = f.etaSecondary
-            val padH = 18f; val padV = 8f; val gap = 1f
-            val bigFm = etaBigPaint.fontMetrics
-            val smallFm = etaSmallPaint.fontMetrics
-            val bigH = bigFm.descent - bigFm.ascent
-            val smallH = if (secondary != null) smallFm.descent - smallFm.ascent else 0f
-            val contentW = maxOf(etaBigPaint.measureText(primary), secondary?.let { etaSmallPaint.measureText(it) } ?: 0f)
-            val pillW = (contentW + padH * 2).coerceAtMost(w * 0.6f)
-            val pillH = padV * 2 + bigH + (if (secondary != null) gap + smallH else 0f)
-            val cxp = w / 2f
-            val bottom = h - 26f
-            val top = bottom - pillH
-            pillRect.set(cxp - pillW / 2f, top, cxp + pillW / 2f, bottom)
-            val r = pillH / 2f
-            canvas.drawRoundRect(pillRect, r, r, etaBgPaint)
-            canvas.drawRoundRect(pillRect, r, r, etaBorderPaint)
-            var baseline = top + padV - bigFm.ascent
-            canvas.drawText(primary, cxp, baseline, etaBigPaint)
-            if (secondary != null) {
-                baseline += bigFm.descent + gap - smallFm.ascent
-                canvas.drawText(secondary, cxp, baseline, etaSmallPaint)
-            }
-        }
 
         if (f.gpsLost || f.gpsWeak) {
             val label = if (f.gpsLost) "GPS lost" else "GPS weak"

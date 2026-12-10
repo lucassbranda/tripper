@@ -59,6 +59,7 @@ fun OpenDashMap(
     riderBearing: Float = 0f,
     requestedZoom: Int? = null,
     alternativePaths: List<List<GeoPoint>> = emptyList(),
+    searchPins: List<GeoPoint> = emptyList(),
 ) {
     val context = LocalContext.current
     remember { MapLibre.getInstance(context) }
@@ -116,6 +117,7 @@ fun OpenDashMap(
                 if (destroyed) return@setStyle
                 style.addImage(RIDER_ICON, chevronBitmap())
                 style.addImage(DEST_ICON, destPinBitmap())
+                for (i in 1..6) style.addImage("search-pin-$i", numberedPinBitmap(i))
                 lineMgr = LineManager(mapView, m, style)
                 symbolMgr = SymbolManager(mapView, m, style).apply {
                     iconAllowOverlap = true; iconIgnorePlacement = true
@@ -140,10 +142,13 @@ fun OpenDashMap(
             )
         }
     }
-    LaunchedEffect(styleReady, dest, riderLat, riderLng, riderBearing, navMode) {
+    LaunchedEffect(styleReady, dest, riderLat, riderLng, riderBearing, navMode, searchPins) {
         if (destroyed) return@LaunchedEffect
         val sm = symbolMgr ?: return@LaunchedEffect
         sm.deleteAll()
+        searchPins.take(6).forEachIndexed { index, p ->
+            sm.create(SymbolOptions().withLatLng(LatLng(p.lat,p.lng)).withIconImage("search-pin-${index+1}").withIconSize(0.9f))
+        }
         dest?.let { sm.create(SymbolOptions().withLatLng(LatLng(it.first, it.second)).withIconImage(DEST_ICON).withIconSize(1.1f)) }
         if (navMode && riderLat != null && riderLng != null) {
             sm.create(
@@ -154,11 +159,20 @@ fun OpenDashMap(
     }
 
     // Camera control.
-    LaunchedEffect(styleReady, riderLat, riderLng, riderBearing, navMode, fitRoute, routePoints, alternativePaths, requestedZoom) {
+    LaunchedEffect(styleReady, riderLat, riderLng, riderBearing, navMode, fitRoute, routePoints, alternativePaths, requestedZoom, dest, searchPins) {
         if (destroyed) return@LaunchedEffect
         val m = map ?: return@LaunchedEffect
         if (!styleReady) return@LaunchedEffect
         when {
+            searchPins.size > 1 -> {
+                val b = LatLngBounds.Builder()
+                searchPins.forEach { b.include(LatLng(it.lat,it.lng)) }
+                runCatching { m.animateCamera(CameraUpdateFactory.newLatLngBounds(b.build(), 45), 250) }
+            }
+            searchPins.size == 1 -> {
+                val p = searchPins.first()
+                runCatching { m.animateCamera(CameraUpdateFactory.newLatLngZoom(LatLng(p.lat,p.lng), 15.0), 250) }
+            }
             fitRoute && routePoints.size >= 2 -> {
                 val b = LatLngBounds.Builder()
                 (routePoints + alternativePaths.flatten()).forEach { b.include(LatLng(it.lat, it.lng)) }
@@ -208,5 +222,17 @@ private fun destPinBitmap(): Bitmap {
     p.color = android.graphics.Color.WHITE; c.drawCircle(s / 2f, s / 2f, s * 0.30f, p)
     p.color = android.graphics.Color.rgb(234, 67, 53); c.drawCircle(s / 2f, s / 2f, s * 0.24f, p)
     p.color = android.graphics.Color.WHITE; c.drawCircle(s / 2f, s / 2f, s * 0.09f, p)
+    return bmp
+}
+
+private fun numberedPinBitmap(number: Int): Bitmap {
+    val bmp = Bitmap.createBitmap(64,64,Bitmap.Config.ARGB_8888)
+    val c = Canvas(bmp)
+    val p = Paint(Paint.ANTI_ALIAS_FLAG)
+    p.color = android.graphics.Color.WHITE; c.drawCircle(32f,32f,28f,p)
+    p.color = android.graphics.Color.rgb(220,55,48); c.drawCircle(32f,32f,24f,p)
+    p.color = android.graphics.Color.WHITE; p.textAlign = Paint.Align.CENTER
+    p.textSize = 29f; p.isFakeBoldText = true
+    c.drawText(number.toString(),32f,42f,p)
     return bmp
 }

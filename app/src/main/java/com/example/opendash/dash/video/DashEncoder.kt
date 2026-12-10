@@ -35,12 +35,13 @@ class DashEncoder(
         const val FPS     = 4
         const val BITRATE = 200_000
         private const val MIME = MediaFormat.MIMETYPE_VIDEO_AVC
-        private const val DRAIN_TIMEOUT_US = 10_000L
+        private const val MAX_DRAIN_BUFFERS = 16
         private const val TAG = "DashEncoder"
     }
 
     private var codec: MediaCodec? = null
     private var inputSurface: Surface? = null
+    private val bufferInfo = MediaCodec.BufferInfo()
 
     fun prepare() {
         val format = MediaFormat.createVideoFormat(MIME, WIDTH, HEIGHT).apply {
@@ -93,12 +94,8 @@ class DashEncoder(
 
     /** Draw one frame into the encoder via hardware canvas. */
     fun renderFrame(draw: (Canvas) -> Unit) {
-        val surface = inputSurface ?: return
-        val canvas = try {
-            surface.lockHardwareCanvas()
-        } catch (e: Exception) {
-            return
-        }
+        val surface = inputSurface ?: error("Encoder surface unavailable")
+        val canvas = surface.lockHardwareCanvas()
         try {
             draw(canvas)
         } finally {
@@ -109,26 +106,28 @@ class DashEncoder(
     /** Pull all available encoded buffers; call after every [renderFrame]. */
     fun drain() {
         val codec = codec ?: return
-        val info = MediaCodec.BufferInfo()
-        while (true) {
-            val idx = codec.dequeueOutputBuffer(info, DRAIN_TIMEOUT_US)
+        val info = bufferInfo
+        repeat(MAX_DRAIN_BUFFERS) {
+            val idx = codec.dequeueOutputBuffer(info, 0L)
             when {
-                idx == MediaCodec.INFO_TRY_AGAIN_LATER -> break
+                idx == MediaCodec.INFO_TRY_AGAIN_LATER -> return
                 idx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> Unit // SPS/PPS come as CODEC_CONFIG buffer
                 idx >= 0 -> {
                     val buf = codec.getOutputBuffer(idx) ?: run {
-                        codec.releaseOutputBuffer(idx, false); continue
+                        codec.releaseOutputBuffer(idx, false); return@repeat
                     }
                     val isKey = (info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0
                     // Pass EVERY buffer through, including CODEC_CONFIG (SPS/PPS) — the
                     // NAL processor needs the parameter sets to bundle them with each IDR,
                     // otherwise the dash can't initialise its decoder and times out.
                     if (info.size > 0) {
+                        buf.position(info.offset)
+                        buf.limit(info.offset + info.size)
                         val data = ByteArray(info.size).also { buf.get(it) }
                         onEncodedData(data, isKey)
                     }
                     codec.releaseOutputBuffer(idx, false)
-                    if ((info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) break
+                    if ((info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) return
                 }
             }
         }

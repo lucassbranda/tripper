@@ -72,7 +72,7 @@ fun RouteScreen(
     Column(Modifier.fillMaxSize()) {
         Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)) {
             OutlinedTextField(value = destinationQuery, onValueChange = { destinationQuery = it; editingDestination = true }, label = { Text("Buscar endereço ou destino") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-            Column(Modifier.heightIn(max = 220.dp).verticalScroll(rememberScrollState())) {
+            Column(Modifier.heightIn(max = 340.dp).verticalScroll(rememberScrollState())) {
             DestinationAutocomplete(destinationQuery, editingDestination) { result ->
                 editingDestination = false
                 destinationQuery = result.name
@@ -85,8 +85,8 @@ fun RouteScreen(
         if (editingDestination && destinationQuery.trim().length >= 4) {
             Text("Escolha uma sugestão ou toque em Buscar destino.", color = TextMid, fontSize = 12.sp, modifier = Modifier.padding(horizontal = 16.dp))
         }
-        // Map preview (top 46%)
-        Box(
+        // While editing, the suggestion map replaces the route preview (one MapView).
+        if (!editingDestination) Box(
             Modifier
                 .fillMaxWidth()
                 .fillMaxHeight(0.42f)
