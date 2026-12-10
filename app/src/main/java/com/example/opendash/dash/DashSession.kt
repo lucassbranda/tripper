@@ -39,7 +39,6 @@ class DashSession(private val scope: CoroutineScope) {
 
     var onButton: ((Byte) -> Unit)? = null
     var onError:  ((String) -> Unit)? = null
-    var onTelemetrySample: ((Int, Int, ByteArray) -> Unit)? = null
     // Read-only count of existing decoded-frame notifications; no wire changes.
     private val decodedCount = java.util.concurrent.atomic.AtomicLong(0)
     val decodedFrames: Long get() = decodedCount.get()
@@ -332,7 +331,6 @@ class DashSession(private val scope: CoroutineScope) {
             if (tlv.type == 0x0F) {
                 val key = auth?.sessionKey
                 val plain = key?.let { aesDecryptCbc(tlv.value, it) }
-                if (plain != null) onTelemetrySample?.invoke(tlv.type.toInt(), tlv.sub.toInt(), plain)
                 DebugLog.i(TAG) { "DASH TELEMETRY 0F sub=0x%02X enc(%dB)=%s  dec=%s".format(
                     tlv.sub, tlv.value.size, tlv.value.toHexFull(),
                     plain?.toHexFull() ?: "<key=${key != null}; decrypt failed>") }
@@ -340,7 +338,6 @@ class DashSession(private val scope: CoroutineScope) {
             }
             // ── 0C xx: dash → app telemetry (trip/odo/fuel/temp — P1b) ──
             if (tlv.type == 0x0C) {
-                onTelemetrySample?.invoke(tlv.type.toInt(), tlv.sub.toInt(), tlv.value)
                 DebugLog.i(TAG) { "DASH TELEMETRY 0C sub=0x%02X (%dB) val=%s"
                     .format(tlv.sub, tlv.value.size, tlv.value.toHexFull()) }
                 continue

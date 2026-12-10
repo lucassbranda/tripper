@@ -54,8 +54,6 @@ data class DashUiState(
     val targetFps: Int = 0,
     val fpsNotice: String? = null,
     val recalculating: Boolean = false,
-    val telemetryCapture: Boolean = false,
-    val telemetrySamples: Int = 0,
     val lastButton: String? = null,
     val ssid: String = "",            // empty until a dash is discovered/paired (see DashConfig)
     val wifiPassword: String = "12345678",  // RE Tripper factory passphrase; rider-overridable
@@ -178,8 +176,6 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
     private var rerouteJob: Job? = null
     @Volatile private var navigationGeneration = 0L
     private val encodedFrames = java.util.concurrent.atomic.AtomicInteger(0)
-    private val telemetry = com.example.opendash.dash.TelemetryCapture()
-    @Volatile private var infoPage = 0
     @Volatile private var sessionDistanceM = 0.0
     @Volatile private var sessionStartedAt = 0L
     @Volatile private var wallpaperFrameRevision = 0
@@ -192,10 +188,11 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
         private const val FPS_IDLE = 2
         private const val BTN_CALL_ANSWER = 0x06
         private const val BTN_CALL_REJECT = 0x07
-        private const val BTN_MAP_ZOOM_IN = 0x14
-        private const val BTN_MAP_ZOOM_OUT = 0x13
-        private const val BTN_MEDIA_NEXT = 0x09
-        private const val BTN_MEDIA_PREVIOUS = 0x0A
+        // Official app v10.1.28: zoom in 13, zoom out 14, recenter 15.
+        private const val BTN_MAP_ZOOM_IN = 0x13
+        private const val BTN_MAP_ZOOM_OUT = 0x14
+        private const val BTN_MAP_RECENTER = 0x15
+        private const val BTN_NAV_STOP = 0x12
     }
 
     /** Project a lat/lng forward [distM] metres along [bearingDeg] (great-circle). */
@@ -263,53 +260,19 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
         }
 
         session.onError = { msg -> _ui.value = _ui.value.copy(errorMessage = msg); refreshStage() }
-        session.onTelemetrySample = { type, sub, data -> telemetry.record(type, sub, data) }
+        // Native instrument data and mode selection remain under dash control.
         session.onButton = { btn ->
             interactionUntil = android.os.SystemClock.elapsedRealtime() + 2_000L
             val code = btn.toInt() and 0xFF
-            val call = CallInfoProvider.incomingCall.value
-            val label = when {
-                call?.incoming == true && code == BTN_CALL_ANSWER -> {
-                    answerCall(call)
-                    "Call answered"
+            val label = when (code) {
+                BTN_MAP_ZOOM_IN -> { zoomIn(); "Aumentar zoom" }
+                BTN_MAP_ZOOM_OUT -> { zoomOut(); "Diminuir zoom" }
+                BTN_MAP_RECENTER -> { recenter(); "Recentralizar mapa" }
+                BTN_NAV_STOP -> {
+                    if (destLat != null && destLng != null) exitNavigation()
+                    "Encerrar rota"
                 }
-                call != null && code == BTN_CALL_REJECT -> {
-                    endCall(call)
-                    if (call.incoming) "Call rejected" else "Call ended"
-                }
-                isIdleWallpaperMode() && code == BTN_MEDIA_NEXT -> {
-                    cycleWallpaper(1)
-                    "Next wallpaper"
-                }
-                isIdleWallpaperMode() && code == BTN_MEDIA_PREVIOUS -> {
-                    cycleWallpaper(-1)
-                    "Previous wallpaper"
-                }
-                code == BTN_MEDIA_NEXT -> {
-                    infoPage = (infoPage + 1) % 4
-                    "Dados: $infoPage"
-                }
-                code == BTN_MEDIA_PREVIOUS -> {
-                    infoPage = (infoPage + 3) % 4
-                    "Dados: $infoPage"
-                }
-                code == BTN_MAP_ZOOM_IN -> {
-                    zoomIn()
-                    "Zoom in"
-                }
-                code == BTN_MAP_ZOOM_OUT -> {
-                    zoomOut()
-                    "Zoom out"
-                }
-                isIdleWallpaperMode() && isNextWallpaperButton(code) -> {
-                    cycleWallpaper(1)
-                    "Next wallpaper"
-                }
-                isIdleWallpaperMode() && isPreviousWallpaperButton(code) -> {
-                    cycleWallpaper(-1)
-                    "Previous wallpaper"
-                }
-                else -> "code 0x${code.toString(16).uppercase()}"
+                else -> "Comando nativo"
             }
             _ui.update { it.copy(lastButton = "$label (0x${code.toString(16).uppercase()})") }
         }
@@ -815,7 +778,7 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
                         _ui.update { it.copy(activeFps = 4, fpsNotice = "Painel não confirmou quadros suficientes; limite reduzido a 4 FPS.") }
                         lowAckWindows = 0
                     }
-                    _ui.update { it.copy(effectiveFps = fps, decodedFps = confirmed, telemetrySamples = telemetry.count, telemetryCapture = telemetry.active) }
+                    _ui.update { it.copy(effectiveFps = fps, decodedFps = confirmed) }
                 }
                 val fast = camMoving || now < interactionUntil
                 val target = FrameRatePolicy.target(activeMode, fast, _ui.value.thermal)
@@ -979,9 +942,8 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
                 append(_ui.value.wallpaperGalleryIndex)
                 append(wallpaperFrameRevision)
             } else {
-                append("nav"); append(infoPage); append(gpsStatus); append(_ui.value.recalculating)
+                append("nav"); append(gpsStatus); append(_ui.value.recalculating)
                 append((loc?.speed?.times(3.6f) ?: 0f).toInt())
-                if (infoPage == 1) append((sessionDistanceM / 100).toInt())
             }
             // High resolution (6 dp ≈ 0.1 m, 0.1° heading) so every smoothed step redraws
             // for buttery motion. Safe from standstill jitter because the camera is fed the
@@ -1103,7 +1065,7 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
             canvas.drawText("Aguardando GPS", bmp.width / 2f, bmp.height / 2f, dashboardText)
         } else {
             mapRenderer.draw(canvas, frame)
-            drawDashboard(canvas, bmp.width, loc)
+            drawMapStatus(canvas, bmp.width)
         }
         drawCallOverlay(canvas, bmp.width, bmp.height)
     }
@@ -1116,58 +1078,15 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
         textAlign = android.graphics.Paint.Align.CENTER
         isFakeBoldText = true
     }
-    private val dashboardArc = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
-        color = 0xC97C8790.toInt()
-        style = android.graphics.Paint.Style.STROKE
-        strokeWidth = 7f
-        strokeCap = android.graphics.Paint.Cap.BUTT
-    }
-    // Upper half of the physical circular display, based on the existing wallpaper
-    // visibility guide (left/right 2% inset, circle height 1.78 * frame height).
-    // Extra inset prevents segments from being clipped by the physical bezel.
-    private val rpmArcBounds = android.graphics.RectF()
-    private fun drawDashboard(canvas: Canvas, width: Int, loc: android.location.Location?) {
+    // Draw only the navigation status; the instrument cluster owns the tachometer.
+    private fun drawMapStatus(canvas: Canvas, width: Int) {
+        if (!_ui.value.recalculating) return
         val x = width / 2f
-        val h = canvas.height.toFloat()
-        val inset = 12f
-        rpmArcBounds.set(width * 0.02f + inset, inset,
-            width * 0.98f - inset, h * 1.78f - inset)
-        // Segmented tachometer along the rim, not a separate gauge in the map.
-        // No segment is lit until a verified live RPM field is available.
-        val count = 9
-        val start = 183f
-        val step = 174f / count
-        for (i in 0 until count) {
-            canvas.drawArc(rpmArcBounds, start + i * step + 1.5f,
-                step - 3f, false, dashboardArc)
-        }
         val y = if (gpsStatus == GpsStatus.GOOD) 48f else 78f
         dashboardText.color = android.graphics.Color.WHITE
-        dashboardText.textSize = 11f
-        canvas.drawRoundRect(x-28f, y-10f, x+28f, y+7f, 7f, 7f, dashboardBg)
-        canvas.drawText("RPM --", x, y+2f, dashboardText)
-        if (_ui.value.recalculating) {
-            dashboardText.textSize = 12f
-            canvas.drawRoundRect(x-62f, y+10f, x+62f, y+30f, 7f, 7f, dashboardBg)
-            canvas.drawText("Recalculando rota", x, y+24f, dashboardText)
-        }
-        if (infoPage == 0) return
-        val speed = if (gpsStatus == GpsStatus.GOOD && loc != null && loc.hasSpeed())
-            "%.0f km/h GPS".format(loc.speed * 3.6f) else "-- km/h GPS"
-        val elapsedMin = if (sessionStartedAt > 0L) ((android.os.SystemClock.elapsedRealtime() - sessionStartedAt) / 60000L).coerceAtLeast(0L) else 0L
-        val (title, value) = when (infoPage) {
-            1 -> "VIAGEM GPS" to ("%.1f km | %d min".format(sessionDistanceM / 1000.0, elapsedMin))
-            2 -> "CONSUMO / AUTONOMIA" to "-- km/l | -- km"
-            else -> "MOTOR / TRIPS ECU" to "-- C | A/B --"
-        }
-        val top = y + (if (_ui.value.recalculating) 35f else 28f)
-        canvas.drawRoundRect(x-82f, top, x+82f, top+49f, 9f, 9f, dashboardBg)
-        dashboardText.textSize = 10f
-        canvas.drawText(title, x, top+12f, dashboardText)
-        dashboardText.textSize = 13f
-        canvas.drawText(value, x, top+27f, dashboardText)
-        dashboardText.textSize = 10f
-        canvas.drawText(if (infoPage == 1) speed else "Dados ECU nao validados", x, top+41f, dashboardText)
+        dashboardText.textSize = 12f
+        canvas.drawRoundRect(x-62f, y+10f, x+62f, y+30f, 7f, 7f, dashboardBg)
+        canvas.drawText("Recalculando rota", x, y+24f, dashboardText)
     }
 
     private val callOverlayBackground by lazy {
@@ -1287,21 +1206,10 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
         return kotlin.math.abs(delta)
     }
 
-    fun startTelemetryCapture() {
-        telemetry.start()
-        _ui.update { it.copy(telemetryCapture = true, telemetrySamples = 0) }
-    }
-    fun stopTelemetryCapture(): String {
-        val data = telemetry.finish()
-        _ui.update { it.copy(telemetryCapture = false, telemetrySamples = telemetry.count) }
-        return data
-    }
-
     private fun teardown() {
-        telemetry.stop()
         navigationGeneration++
         initialRouteJob?.cancel(); rerouteJob?.cancel(); rerouting = false
-        _ui.update { it.copy(recalculating = false, telemetryCapture = false, effectiveFps = 0f, decodedFps = 0f, activeFps = 0, targetFps = 0, fpsNotice = null) }
+        _ui.update { it.copy(recalculating = false, effectiveFps = 0f, decodedFps = 0f, activeFps = 0, targetFps = 0, fpsNotice = null) }
         streamJob?.cancel(); streamJob = null
         stopMediaForwarding()
         encoder?.release(); encoder = null

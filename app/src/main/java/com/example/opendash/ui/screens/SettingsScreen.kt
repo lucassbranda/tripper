@@ -119,6 +119,7 @@ fun SettingsScreen(
             Text("Escolha o limite de quadros por segundo. O modo é salvo e aplicado na próxima conexão.", color = TextMid, fontSize = 13.sp)
             val options = listOf(
                 4 to "Compatibilidade",
+                5 to "Referência oficial",
                 8 to "Econômico",
                 15 to "Equilibrado",
                 30 to "Fluido",
@@ -132,7 +133,7 @@ fun SettingsScreen(
                         onClick = { dashViewModel.setMaxFps(fps) })
                     Column(Modifier.weight(1f)) {
                         Text("$name • até $fps FPS", color = TextHi, fontSize = 15.sp)
-                        if (fps > 4) Text("Experimental", color = TextMid, fontSize = 11.sp)
+                        if (fps > 4) Text("Requer teste na moto", color = TextMid, fontSize = 11.sp)
                     }
                 }
             }
@@ -143,7 +144,7 @@ fun SettingsScreen(
                 if (dash.activeFps != dash.requestedFps) Text("Desconecte e reconecte com a moto parada para aplicar a seleção.", color = Gold, fontSize = 12.sp)
             }
             dash.fpsNotice?.let { Text(it, color = Warn, fontSize = 12.sp) }
-            Text("Se houver travamentos, selecione 4 FPS e reconecte. Taxas superiores ainda precisam de teste no Tripper.", color = TextMid, fontSize = 12.sp)
+            Text("Se houver travamentos, selecione 4 FPS e reconecte. O perfil de 5 FPS vem do APK oficial; sua compatibilidade com nossa projeção também precisa de teste.", color = TextMid, fontSize = 12.sp)
         }
         SectionLabel("Instruções de voz")
         SettingsGroup(padding = 14.dp) {
@@ -154,19 +155,6 @@ fun SettingsScreen(
                     else -> com.example.opendash.dash.nav.VoiceMode.CHIME
                 })
             }, Modifier.fillMaxWidth())
-        }
-        SectionLabel("Diagnóstico do conta-giros")
-        SettingsGroup(padding = 14.dp) {
-            Text("RPM ainda não identificado. Com a moto parada, capture até 30 segundos de dados brutos do painel. Nada é enviado automaticamente.", color = TextMid, fontSize = 13.sp)
-            Spacer(Modifier.height(8.dp))
-            Text("Amostras: ${dash.telemetrySamples}", color = TextHi)
-            OpenDashBtn("Iniciar captura RPM", onClick = { dashViewModel.startTelemetryCapture() },
-                enabled = conn == ConnectionState.Connected && !dash.telemetryCapture, modifier = Modifier.fillMaxWidth())
-            OpenDashBtn("Copiar diagnóstico", onClick = {
-                val result = dashViewModel.stopTelemetryCapture()
-                val clipboard = ctx.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
-                clipboard.setPrimaryClip(android.content.ClipData.newPlainText("Telemetria", result))
-            }, enabled = dash.telemetryCapture || dash.telemetrySamples > 0, variant = BtnVariant.Secondary, modifier = Modifier.fillMaxWidth())
         }
         SectionLabel("Sobre")
         Text("Himalayan Connect ${BuildConfig.VERSION_NAME} — derivado do OpenDash (Apache 2.0). Protocolo Tripper não oficial. Configure com a moto parada. Dados de navegação são locais; endereços e rotas usam serviços externos.", color = TextMid, fontSize = 13.sp)

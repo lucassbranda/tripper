@@ -3,6 +3,7 @@ package com.example.opendash.dash.video
 /** User-selectable experimental stream caps; 4 fps preserves the original profile. */
 enum class FrameRateMode(val maxFps: Int, val bitrate: Int) {
     COMPATIBILITY(4, 200_000),
+    OFFICIAL_REFERENCE(5, 204_800),
     ECO(8, 320_000),
     BALANCED(15, 500_000),
     FLUID(30, 800_000);

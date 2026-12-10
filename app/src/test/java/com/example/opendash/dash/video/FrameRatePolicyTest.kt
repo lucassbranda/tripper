@@ -19,5 +19,6 @@ class FrameRatePolicyTest {
     @Test fun unsupportedPreferenceUsesCompatibility() {
         assertEquals(FrameRateMode.COMPATIBILITY, FrameRateMode.fromFps(999))
         assertEquals(FrameRateMode.BALANCED, FrameRateMode.fromFps(15))
+        assertEquals(FrameRateMode.OFFICIAL_REFERENCE, FrameRateMode.fromFps(5))
     }
 }
