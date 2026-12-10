@@ -2,6 +2,7 @@ package com.example.opendash.dash
 
 import com.example.opendash.dash.protocol.DashCommands
 import com.example.opendash.dash.protocol.K1GPacket
+import com.example.opendash.dash.protocol.NativeDisplayMode
 import com.example.opendash.util.DebugLog
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -39,6 +40,15 @@ class DashSession(private val scope: CoroutineScope) {
 
     var onButton: ((Byte) -> Unit)? = null
     var onError:  ((String) -> Unit)? = null
+    // Opt-in compatibility experiment; initial authentication is unchanged.
+    @Volatile var respectNativeMode = false
+    @Volatile var nativeDisplayMode = NativeDisplayMode.UNKNOWN
+        private set
+    @Volatile var projectionPaused = false
+        private set
+    private val projectionLock = Any()
+    @Volatile var projectionRevision = 0L
+        private set
     // Read-only count of existing decoded-frame notifications; no wire changes.
     private val decodedCount = java.util.concurrent.atomic.AtomicLong(0)
     val decodedFrames: Long get() = decodedCount.get()
@@ -129,7 +139,33 @@ class DashSession(private val scope: CoroutineScope) {
         launchMediaInfo()
     }
 
-    fun sendRtp(packet: ByteArray) { socket?.sendRtp(packet) }
+    fun sendRtp(packet: ByteArray) {
+        if (!projectionPaused) socket?.sendRtp(packet)
+    }
+
+    // Inbound mode signal comes from the physical dash, never a guessed RPM.
+    // The experimental transition only uses existing, display-only commands.
+    private fun handleNativeDisplayMode(mode: NativeDisplayMode, sock: DashSocket) {
+        nativeDisplayMode = mode
+        if (!respectNativeMode || _state.value != DashState.STREAMING) return
+        synchronized(projectionLock) {
+            if (sock !== socket || _state.value != DashState.STREAMING) return
+            val pause = mode == NativeDisplayMode.ANALOG
+            if (pause == projectionPaused) return
+            if (pause) {
+                projectionPaused = true
+                projectionRevision++
+                sock.send(DashCommands.projectionStop())
+                sock.send(DashCommands.projectionOff())
+            } else {
+                sock.send(DashCommands.projectionFrame())
+                sock.send(DashCommands.projectionOn())
+                if (navChromeEnabled) sock.send(liveRouteCard(projectionOn = true))
+                projectionRevision++
+                projectionPaused = false
+            }
+        }
+    }
 
     fun updateRouteCard(name: String) {
         destinationName = name.ifBlank { "OpenDash" }
@@ -137,17 +173,27 @@ class DashSession(private val scope: CoroutineScope) {
         navChromeEnabled = destinationName != "OpenDash"
         if (navChromeEnabled && (_state.value == DashState.READY || _state.value == DashState.STREAMING)) {
             scope.launch(Dispatchers.IO) {
-                socket?.send(liveRouteCard(projectionOn = true))
+                synchronized(projectionLock) {
+                    socket?.send(liveRouteCard(projectionOn = !projectionPaused))
+                }
             }
         } else if (_state.value == DashState.READY || _state.value == DashState.STREAMING) {
             scope.launch(Dispatchers.IO) {
-                socket?.send(DashCommands.projectionStop())
+                synchronized(projectionLock) {
+                    if (!projectionPaused) socket?.send(DashCommands.projectionStop())
+                }
                 delay(40)
-                socket?.send(DashCommands.projectionOff())
+                synchronized(projectionLock) {
+                    if (!projectionPaused) socket?.send(DashCommands.projectionOff())
+                }
                 delay(40)
-                socket?.send(DashCommands.projectionFrame())
+                synchronized(projectionLock) {
+                    if (!projectionPaused) socket?.send(DashCommands.projectionFrame())
+                }
                 delay(40)
-                socket?.send(DashCommands.projectionOn())
+                synchronized(projectionLock) {
+                    if (!projectionPaused) socket?.send(DashCommands.projectionOn())
+                }
             }
         }
     }
@@ -160,6 +206,8 @@ class DashSession(private val scope: CoroutineScope) {
         navInfoJob?.cancel(); mediaInfoJob?.cancel()
         navActive = false
         navChromeEnabled = false
+        projectionPaused = false
+        nativeDisplayMode = NativeDisplayMode.UNKNOWN
         socket?.let {
             runCatching { it.send(DashCommands.projectionStop()) }
             runCatching { it.send(DashCommands.projectionOff()) }
@@ -182,6 +230,8 @@ class DashSession(private val scope: CoroutineScope) {
                 return
             }
 
+            projectionPaused = false
+            nativeDisplayMode = NativeDisplayMode.UNKNOWN
             auth = DashAuth(ssid)
             authConfirmed = false
             authRetries = 0
@@ -313,35 +363,25 @@ class DashSession(private val scope: CoroutineScope) {
                 decodedCount.incrementAndGet()
                 continue
             }
+            // Official APK: 09 07 55/AA selects analog/digital.
+            NativeDisplayMode.fromEvent(tlv.type, tlv.sub, tlv.value)?.let { mode ->
+                handleNativeDisplayMode(mode, sock)
+            }
+            if (tlv.type == 0x09 && tlv.sub == 0x07) continue
             // ── 09 00: button / joystick event → echo ack + notify UI ──
             if (tlv.type == 0x09 && tlv.sub == 0x00 && tlv.value.isNotEmpty()) {
                 val btn = tlv.value.last()  // 0900 0001 <code>
                 DebugLog.i(TAG) { "JOYSTICK 09 00 → code 0x${(btn.toInt() and 0xFF).toString(16).uppercase()}  full=${tlv.value.toHexFull()}" }
+                // Official recenter handler sends this display command before the echo ACK.
+                if (respectNativeMode && (btn.toInt() and 0xff) == 0x15) {
+                    sock.send(K1GPacket.build(K1GPacket.tlv(0x06, 0x0C, 0x30)))
+                }
                 sock.send(DashCommands.buttonAck(btn))
                 scope.launch(Dispatchers.Main) { onButton?.invoke(btn) }
                 continue
             }
-            // ── 0F: vehicle-secure telemetry (AES-256-CBC under the session key,
-            //    IV = first 16 bytes). This is the dash's instrument-cluster data
-            //    (likely trip/odo/fuel/speed/temp). The better-dash reference only
-            //    logs these as ciphertext — we actually DECRYPT with our session key
-            //    and log the plaintext for field-mapping (P1b). It arrives over our
-            //    own session, so plain `adb logcat -s DashSession` captures it — no
-            //    root, no monitor mode. ──
-            if (tlv.type == 0x0F) {
-                val key = auth?.sessionKey
-                val plain = key?.let { aesDecryptCbc(tlv.value, it) }
-                DebugLog.i(TAG) { "DASH TELEMETRY 0F sub=0x%02X enc(%dB)=%s  dec=%s".format(
-                    tlv.sub, tlv.value.size, tlv.value.toHexFull(),
-                    plain?.toHexFull() ?: "<key=${key != null}; decrypt failed>") }
-                continue
-            }
-            // ── 0C xx: dash → app telemetry (trip/odo/fuel/temp — P1b) ──
-            if (tlv.type == 0x0C) {
-                DebugLog.i(TAG) { "DASH TELEMETRY 0C sub=0x%02X (%dB) val=%s"
-                    .format(tlv.sub, tlv.value.size, tlv.value.toHexFull()) }
-                continue
-            }
+            // Native instruments are owned by the cluster; do not decrypt or retain ECU data.
+            if (tlv.type == 0x0F || tlv.type == 0x0C) continue
             // Log every OTHER incoming event (e.g. joystick in nav view, or the dash's
             // 'exit navigation' selection) in FULL so its TLV can be identified + mapped.
             DebugLog.i(TAG) { "DASH EVENT type=0x%02X sub=0x%02X (%dB) val=%s"
@@ -366,7 +406,9 @@ class DashSession(private val scope: CoroutineScope) {
         projHbJob?.cancel()
         projHbJob = scope.launch(Dispatchers.IO) {
             while (isActive && _state.value == DashState.STREAMING) {
-                socket?.send(DashCommands.projectionFrame())
+                synchronized(projectionLock) {
+                    if (!projectionPaused) socket?.send(DashCommands.projectionFrame())
+                }
                 delay(PROJ_HB_MS)
             }
         }
@@ -376,7 +418,9 @@ class DashSession(private val scope: CoroutineScope) {
         routeCardJob?.cancel()
         routeCardJob = scope.launch(Dispatchers.IO) {
             while (isActive && _state.value == DashState.STREAMING) {
-                if (navChromeEnabled) socket?.send(liveRouteCard(projectionOn = true))
+                synchronized(projectionLock) {
+                    if (navChromeEnabled) socket?.send(liveRouteCard(projectionOn = !projectionPaused))
+                }
                 delay(ROUTE_CARD_MS)
             }
         }
@@ -386,16 +430,19 @@ class DashSession(private val scope: CoroutineScope) {
         navInfoJob?.cancel()
         navInfoJob = scope.launch(Dispatchers.IO) {
             while (isActive && _state.value == DashState.STREAMING) {
-                if (navChromeEnabled && navActive) {
-                    socket?.send(
-                        DashCommands.activeNavPacket(
-                            maneuver = navManeuver,
-                            primaryDist = navPrimaryDist,
-                            primaryUnit = navPrimaryUnit,
-                            totalDist = navTotalDist,
-                            totalUnit = navTotalUnit,
+                synchronized(projectionLock) {
+                    if (navChromeEnabled && navActive) {
+                        socket?.send(
+                            DashCommands.activeNavPacket(
+                                maneuver = navManeuver,
+                                primaryDist = navPrimaryDist,
+                                primaryUnit = navPrimaryUnit,
+                                totalDist = navTotalDist,
+                                totalUnit = navTotalUnit,
+                                projectionOn = !projectionPaused,
+                            )
                         )
-                    )
+                    }
                 }
                 delay(ROUTE_CARD_MS)
             }
@@ -435,15 +482,4 @@ class DashSession(private val scope: CoroutineScope) {
     private fun ByteArray.toHexFull(): String =
         joinToString(" ") { "%02X".format(it) }
 
-    /** AES-256-CBC/PKCS5 decrypt of an [iv(16) ‖ ciphertext] blob under the session key. */
-    private fun aesDecryptCbc(ivAndCt: ByteArray, key: ByteArray): ByteArray? = runCatching {
-        if (ivAndCt.size <= 16) return null
-        val cipher = javax.crypto.Cipher.getInstance("AES/CBC/PKCS5Padding")
-        cipher.init(
-            javax.crypto.Cipher.DECRYPT_MODE,
-            javax.crypto.spec.SecretKeySpec(key, "AES"),
-            javax.crypto.spec.IvParameterSpec(ivAndCt.copyOfRange(0, 16)),
-        )
-        cipher.doFinal(ivAndCt.copyOfRange(16, ivAndCt.size))
-    }.getOrNull()
 }

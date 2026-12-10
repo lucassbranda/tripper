@@ -256,6 +256,7 @@ fun DashScreen(vm: DashViewModel = viewModel()) {
         }
 
         if (streaming) {
+            Text("Painel: ${ui.nativeDisplayMode}" + if (ui.projectionPaused) " • mapa pausado" else "", color = TextMid, fontSize = 12.sp)
             Text("FPS alvo: ${ui.targetFps} / ${ui.activeFps} | Zoom: ${ui.mapZoom}", color = TextMid, fontSize = 12.sp)
             Text("Codificado: %.1f | Confirmado: %.1f FPS".format(ui.effectiveFps, ui.decodedFps), color = TextMid, fontSize = 12.sp)
             ui.fpsNotice?.let { Text(it, color = Warn, fontSize = 12.sp) }

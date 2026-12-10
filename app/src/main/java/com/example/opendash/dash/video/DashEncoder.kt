@@ -134,6 +134,13 @@ class DashEncoder(
         }
     }
 
+    /** Request a fresh IDR when projection resumes; encoder format is unchanged. */
+    fun requestSyncFrame() {
+        codec?.setParameters(android.os.Bundle().apply {
+            putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0)
+        })
+    }
+
     fun release() {
         runCatching { codec?.stop() }
         runCatching { codec?.release() }

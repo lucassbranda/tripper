@@ -53,6 +53,9 @@ data class DashUiState(
     val activeFps: Int = 0,
     val targetFps: Int = 0,
     val fpsNotice: String? = null,
+    val nativeModeEnabled: Boolean = false,
+    val nativeDisplayMode: String = "Desconhecido",
+    val projectionPaused: Boolean = false,
     val recalculating: Boolean = false,
     val lastButton: String? = null,
     val ssid: String = "",            // empty until a dash is discovered/paired (see DashConfig)
@@ -91,7 +94,8 @@ data class DashUiState(
 class DashViewModel(app: Application) : AndroidViewModel(app) {
     private val fpsPreferences = app.getSharedPreferences("navigation_performance", android.content.Context.MODE_PRIVATE)
     @Volatile private var selectedMode = FrameRateMode.fromFps(fpsPreferences.getInt("max_fps", 4))
-    private val _ui = MutableStateFlow(DashUiState(requestedFps = selectedMode.maxFps))
+    private val _ui = MutableStateFlow(DashUiState(requestedFps = selectedMode.maxFps,
+        nativeModeEnabled = fpsPreferences.getBoolean("native_mode", false)))
     val ui = _ui.asStateFlow()
 
     private val session     = DashSession(viewModelScope)
@@ -296,6 +300,7 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
     fun connect() {
         if (_ui.value.stage == ConnStage.STREAMING || _ui.value.stage == ConnStage.AUTH || _ui.value.stage == ConnStage.WIFI) return
         userWantsConnection = true
+        session.respectNativeMode = _ui.value.nativeModeEnabled
         _ui.value = _ui.value.copy(errorMessage = null)
         DashKeepAliveService.start(getApplication())
         location.start()
@@ -668,6 +673,12 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
 
     // ── Video + nav loop ────────────────────────────────────────────────────
 
+    fun setNativeModeEnabled(enabled: Boolean) {
+        fpsPreferences.edit().putBoolean("native_mode", enabled).apply()
+        _ui.update { it.copy(nativeModeEnabled = enabled) }
+        // The saved profile is applied at the next explicit connection.
+    }
+
     fun setMaxFps(fps: Int) {
         selectedMode = FrameRateMode.fromFps(fps)
         fpsPreferences.edit().putInt("max_fps", selectedMode.maxFps).apply()
@@ -722,23 +733,43 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
             var fpsCount = 0
             var decodedAt = session.decodedFrames
             var lowAckWindows = 0
+            var lastProjectionRevision = session.projectionRevision
             // The loop must NEVER die silently: the session's heartbeats keep the dash
             // connected, so a dead frame loop = frozen map with the connection "up".
             while (isActive && session.state.value == DashState.STREAMING) {
                 val frameStart = android.os.SystemClock.elapsedRealtime()
                 try {
-                    tick()
-                    // Push the (possibly cached) frame to the encoder at a steady 4 fps.
+                    val paused = session.projectionPaused
+                    val revision = session.projectionRevision
+                    if (revision != lastProjectionRevision) {
+                        lastProjectionRevision = revision
+                        lowAckWindows = 0
+                        if (!paused) {
+                            lastSignature = ""
+                            // Recreate on resume if the hardware cannot request an IDR.
+                            if (runCatching { encoder?.requestSyncFrame() }.isFailure) {
+                                encoder?.release()
+                                encoder = prepareMode(activeMode)
+                            }
+                        }
+                    }
+                    val modeLabel = when (session.nativeDisplayMode) {
+                        com.example.opendash.dash.protocol.NativeDisplayMode.ANALOG -> "Analógico"
+                        com.example.opendash.dash.protocol.NativeDisplayMode.DIGITAL -> "Digital"
+                        else -> "Desconhecido"
+                    }
+                    _ui.update { it.copy(projectionPaused = paused, nativeDisplayMode = modeLabel) }
+                    tick(render = !paused)
                     val bmp = frameBitmap
                     val enc = encoder
-                    if (bmp != null && enc != null) {
+                    if (!paused && bmp != null && enc != null) {
                         enc.renderFrame { canvas -> canvas.drawBitmap(bmp, 0f, 0f, null) }
                         enc.drain()
                     }
                     failures = 0
                     // Warm the tile cache ahead of the rider every ~20 s.
                     val now = System.currentTimeMillis()
-                    if (route != null && now - lastPrefetch > 60_000) {
+                    if (!session.projectionPaused && route != null && now - lastPrefetch > 60_000) {
                         lastPrefetch = now
                         location.location.value?.let { tiles.prefetch(it.latitude, it.longitude) }
                     }
@@ -770,7 +801,7 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
                     val decoded = session.decodedFrames
                     val confirmed = (decoded - decodedAt) * 1000f / elapsed
                     fpsCount = count; fpsAt = now; decodedAt = decoded
-                    val fastWindow = _ui.value.targetFps > 4
+                    val fastWindow = !session.projectionPaused && _ui.value.targetFps > 4
                     lowAckWindows = if (activeMode.maxFps > 4 && fastWindow && fps >= 4f && confirmed < fps * 0.45f) lowAckWindows + 1 else 0
                     if (lowAckWindows >= 3) {
                         // Reduce feed rate without altering control packets or restarting the dash session.
@@ -781,16 +812,16 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
                     _ui.update { it.copy(effectiveFps = fps, decodedFps = confirmed) }
                 }
                 val fast = camMoving || now < interactionUntil
-                val target = FrameRatePolicy.target(activeMode, fast, _ui.value.thermal)
+                val target = if (session.projectionPaused) 0 else FrameRatePolicy.target(activeMode, fast, _ui.value.thermal)
                 if (target != _ui.value.targetFps) _ui.update { it.copy(targetFps = target) }
                 // Deadline pacing: rendering time is part of the frame interval.
-                delay((1000L / target - (now - frameStart)).coerceAtLeast(1L))
+                delay((1000L / target.coerceAtLeast(1) - (now - frameStart)).coerceAtLeast(1L))
             }
         }
     }
 
     /** Compute nav state, push nav-info to the dash, and redraw the frame only if it changed. */
-    private fun tick() {
+    private fun tick(render: Boolean = true) {
         // Revert to follow mode after the rider stops nudging the joystick.
         if (!followMode && System.currentTimeMillis() - lastManualPanAt > MANUAL_IDLE_MS) {
             panX = 0f; panY = 0f; followMode = true
@@ -932,6 +963,7 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
         val centerLng = if (haveTarget) camLng else 0.0
         val camHeading = if (haveTarget) camHdg else heading
 
+        if (!render) return
         val sig = buildString {
             if (isIdleWallpaperMode()) {
                 append("idle:${_ui.value.wallpaperPath}")
@@ -1209,7 +1241,7 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
     private fun teardown() {
         navigationGeneration++
         initialRouteJob?.cancel(); rerouteJob?.cancel(); rerouting = false
-        _ui.update { it.copy(recalculating = false, effectiveFps = 0f, decodedFps = 0f, activeFps = 0, targetFps = 0, fpsNotice = null) }
+        _ui.update { it.copy(recalculating = false, effectiveFps = 0f, decodedFps = 0f, activeFps = 0, targetFps = 0, fpsNotice = null, projectionPaused = false, nativeDisplayMode = "Desconhecido") }
         streamJob?.cancel(); streamJob = null
         stopMediaForwarding()
         encoder?.release(); encoder = null

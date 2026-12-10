@@ -108,6 +108,18 @@ fun SettingsScreen(
             }
             OpenDashBtn("Esquecer pareamento", onClick = { confirmForget = true }, variant = BtnVariant.Ghost, modifier = Modifier.fillMaxWidth())
         }
+        SectionLabel("Compatibilidade com o painel")
+        SettingsGroup(padding = 14.dp) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text("Respeitar modo nativo", color = TextHi, fontSize = 15.sp)
+                    Text("Experimental: responde à alternância analógico/digital do painel. A projeção pode ser pausada; o GPS continua.", color = TextMid, fontSize = 12.sp)
+                }
+                Switch(checked = dash.nativeModeEnabled, onCheckedChange = { dashViewModel.setNativeModeEnabled(it) })
+            }
+            Text("Aplica na próxima conexão. Se o mapa não voltar, desative e reconecte com a moto parada.", color = TextMid, fontSize = 12.sp)
+            Text("Último modo informado: ${dash.nativeDisplayMode}", color = TextHi, fontSize = 13.sp)
+        }
         SectionLabel("Mapa")
         SettingsGroup(padding = 14.dp) {
             Text(if (dash.headingUp) "Orientação: sentido da viagem" else "Orientação: norte para cima", color = TextHi)
