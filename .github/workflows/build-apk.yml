@@ -18,7 +18,8 @@ jobs:
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: '17'
+          java-version: '21'
+          cache: gradle
       - name: Verify Android SDK
         run: |
           SDK="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
@@ -31,7 +32,11 @@ jobs:
       - name: Build debug APK
         run: |
           chmod +x gradlew
-          ./gradlew --no-daemon :app:assembleDebug
+          for attempt in 1 2 3; do
+            if ./gradlew --no-daemon :app:assembleDebug; then exit 0; fi
+            if [ "$attempt" = 3 ]; then exit 1; fi
+            sleep 15
+          done
       - name: Publish test APK
         uses: actions/upload-artifact@v4
         with:
