@@ -79,7 +79,7 @@ class LocationTracker(context: Context) {
             // ages out, and a coarse NETWORK fix takes over → the marker drifts.
             for (provider in listOf(LocationManager.GPS_PROVIDER, LocationManager.NETWORK_PROVIDER)) {
                 if (lm.isProviderEnabled(provider)) {
-                    lm.requestLocationUpdates(provider, 500L, 0f, listener, Looper.getMainLooper())
+                    lm.requestLocationUpdates(provider, 1000L, 0f, listener, Looper.getMainLooper())
                 }
             }
             running = true

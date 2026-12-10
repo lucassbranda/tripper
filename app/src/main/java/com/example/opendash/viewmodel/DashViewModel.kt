@@ -161,6 +161,9 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
     private var frameBitmap: Bitmap? = null
     private var lastSignature = ""
     private var lastRedrawAt = 0L
+    @Volatile private var infoPage = 0
+    @Volatile private var sessionDistanceM = 0.0
+    @Volatile private var sessionStartedAt = 0L
     @Volatile private var wallpaperFrameRevision = 0
 
     companion object {
@@ -245,7 +248,6 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
         session.onButton = { btn ->
             val code = btn.toInt() and 0xFF
             val call = CallInfoProvider.incomingCall.value
-            val mediaActive = mediaInfo.nowPlaying.value != null
             val label = when {
                 call?.incoming == true && code == BTN_CALL_ANSWER -> {
                     answerCall(call)
@@ -263,19 +265,19 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
                     cycleWallpaper(-1)
                     "Previous wallpaper"
                 }
-                !isIdleWallpaperMode() && mediaActive && code == BTN_MEDIA_NEXT -> {
-                    mediaInfo.skipNext()
-                    "Next track"
+                code == BTN_MEDIA_NEXT -> {
+                    infoPage = (infoPage + 1) % 4
+                    "Dados: $infoPage"
                 }
-                !isIdleWallpaperMode() && mediaActive && code == BTN_MEDIA_PREVIOUS -> {
-                    mediaInfo.skipPrevious()
-                    "Previous track"
+                code == BTN_MEDIA_PREVIOUS -> {
+                    infoPage = (infoPage + 3) % 4
+                    "Dados: $infoPage"
                 }
-                code == BTN_MAP_ZOOM_IN || (!mediaActive && code == BTN_MEDIA_NEXT) -> {
+                code == BTN_MAP_ZOOM_IN -> {
                     zoomIn()
                     "Zoom in"
                 }
-                code == BTN_MAP_ZOOM_OUT || (!mediaActive && code == BTN_MEDIA_PREVIOUS) -> {
+                code == BTN_MAP_ZOOM_OUT -> {
                     zoomOut()
                     "Zoom out"
                 }
@@ -360,10 +362,13 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
     private fun startRecording() {
         if (recorder.isRecording) return
         recorder.start()
+        sessionDistanceM = 0.0
+        sessionStartedAt = android.os.SystemClock.elapsedRealtime()
         recordJob = viewModelScope.launch {
             location.location.collect { loc ->
                 if (loc != null) {
                     recorder.add(loc.latitude, loc.longitude, loc.speed, loc.accuracy, loc.time)
+                    sessionDistanceM = recorder.currentDistanceMeters
                 }
             }
         }
@@ -547,7 +552,7 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private fun isIdleWallpaperMode(): Boolean =
-        destLat == null && destLng == null && route == null
+        destLat == null && destLng == null && route == null && !_ui.value.wallpaperPath.isNullOrBlank()
 
     private fun isNextWallpaperButton(code: Int): Boolean =
         code == 0x06 || code == 0x09 || code == 0x22
@@ -671,7 +676,7 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
 
         session.startStreaming()
         startMediaForwarding()
-        location.location.value?.let { tiles.prefetch(it.latitude, it.longitude) }
+        if (route != null) location.location.value?.let { tiles.prefetch(it.latitude, it.longitude) }
 
         streamJob = viewModelScope.launch(Dispatchers.Default) {
             var lastPrefetch = 0L
@@ -691,7 +696,7 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
                     failures = 0
                     // Warm the tile cache ahead of the rider every ~20 s.
                     val now = System.currentTimeMillis()
-                    if (now - lastPrefetch > 20_000) {
+                    if (route != null && now - lastPrefetch > 60_000) {
                         lastPrefetch = now
                         location.location.value?.let { tiles.prefetch(it.latitude, it.longitude) }
                     }
@@ -864,7 +869,7 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
         val camHeading = if (haveTarget) camHdg else heading
 
         val sig = buildString {
-            if (r == null && dLat == null && dLng == null) {
+            if (isIdleWallpaperMode()) {
                 append("idle:${_ui.value.wallpaperPath}")
                 append(_ui.value.wallpaperKind)
                 append(_ui.value.wallpaperFit)
@@ -873,7 +878,9 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
                 append(_ui.value.wallpaperGalleryIndex)
                 append(wallpaperFrameRevision)
             } else {
-                append("nav")
+                append("nav"); append(infoPage); append(gpsStatus)
+                append((loc?.speed?.times(3.6f) ?: 0f).toInt())
+                if (infoPage == 1) append((sessionDistanceM / 100).toInt())
             }
             // High resolution (6 dp ≈ 0.1 m, 0.1° heading) so every smoothed step redraws
             // for buttery motion. Safe from standstill jitter because the camera is fed the
@@ -928,7 +935,7 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
     ) {
         val bmp = frameBitmap ?: return
         val loc = location.location.value
-        if (route == null && destLat == null && destLng == null) {
+        if (isIdleWallpaperMode()) {
             val canvas = Canvas(bmp)
             idleRenderer.draw(
                 canvas,
@@ -980,8 +987,60 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
             gpsLost = gpsStatus == GpsStatus.LOST,
         )
         val canvas = Canvas(bmp)
-        mapRenderer.draw(canvas, frame)
+        if (!camInit && destLat == null && destLng == null) {
+            canvas.drawColor(android.graphics.Color.rgb(24, 31, 39))
+            dashboardText.color = android.graphics.Color.WHITE
+            dashboardText.textSize = 17f
+            canvas.drawText("Aguardando GPS", bmp.width / 2f, bmp.height / 2f, dashboardText)
+        } else {
+            mapRenderer.draw(canvas, frame)
+            drawDashboard(canvas, bmp.width, loc)
+        }
         drawCallOverlay(canvas, bmp.width, bmp.height)
+    }
+
+    private val dashboardBg = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+        color = 0xE61A2129.toInt()
+    }
+    private val dashboardText = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+        color = android.graphics.Color.WHITE
+        textAlign = android.graphics.Paint.Align.CENTER
+        isFakeBoldText = true
+    }
+    private val dashboardArc = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+        color = 0xFF9BA9B5.toInt()
+        style = android.graphics.Paint.Style.STROKE
+        strokeWidth = 3f
+    }
+    private fun drawDashboard(canvas: Canvas, width: Int, loc: android.location.Location?) {
+        val x = width / 2f
+        // The neutral RPM outline deliberately has no needle or scale until ECU fields are validated.
+        // Keep all text well inside the round safe area, clear of the native speed display and ETA.
+        val y = if (gpsStatus == GpsStatus.GOOD) 47f else 78f
+        canvas.drawCircle(x, y, 24f, dashboardBg)
+        canvas.drawArc(x-21f, y-21f, x+21f, y+21f, 145f, 250f, false, dashboardArc)
+        dashboardText.color = android.graphics.Color.WHITE
+        dashboardText.textSize = 11f
+        canvas.drawText("RPM", x, y-2f, dashboardText)
+        dashboardText.textSize = 14f
+        canvas.drawText("--", x, y+13f, dashboardText)
+        if (infoPage == 0) return
+        val speed = if (gpsStatus == GpsStatus.GOOD && loc != null && loc.hasSpeed())
+            "%.0f km/h GPS".format(loc.speed * 3.6f) else "-- km/h GPS"
+        val elapsedMin = if (sessionStartedAt > 0L) ((android.os.SystemClock.elapsedRealtime() - sessionStartedAt) / 60000L).coerceAtLeast(0L) else 0L
+        val (title, value) = when (infoPage) {
+            1 -> "VIAGEM GPS" to ("%.1f km | %d min".format(sessionDistanceM / 1000.0, elapsedMin))
+            2 -> "CONSUMO / AUTONOMIA" to "-- km/l | -- km"
+            else -> "MOTOR / TRIPS ECU" to "-- C | A/B --"
+        }
+        val top = y + 28f
+        canvas.drawRoundRect(x-82f, top, x+82f, top+49f, 9f, 9f, dashboardBg)
+        dashboardText.textSize = 10f
+        canvas.drawText(title, x, top+12f, dashboardText)
+        dashboardText.textSize = 13f
+        canvas.drawText(value, x, top+27f, dashboardText)
+        dashboardText.textSize = 10f
+        canvas.drawText(if (infoPage == 1) speed else "Dados ECU nao validados", x, top+41f, dashboardText)
     }
 
     private val callOverlayBackground by lazy {

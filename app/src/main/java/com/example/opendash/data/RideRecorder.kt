@@ -21,6 +21,7 @@ class RideRecorder {
     private var recording = false
 
     val isRecording: Boolean get() = recording
+    val currentDistanceMeters: Double get() = distanceM
 
     fun start() {
         points.clear(); distanceM = 0.0; maxSpeed = 0.0; last = null

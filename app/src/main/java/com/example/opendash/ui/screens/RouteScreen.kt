@@ -10,6 +10,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -54,6 +55,7 @@ fun RouteScreen(
         com.example.opendash.dash.nav.VoiceMode.CHIME -> "Chime only"
         com.example.opendash.dash.nav.VoiceMode.FULL  -> "Full TTS"
     }
+    var destinationQuery by remember { mutableStateOf("") }
     var sent by remember { mutableStateOf(false) }
     var showSave by remember { mutableStateOf(false) }
     var editing by remember { mutableStateOf<com.example.opendash.data.SavedLocation?>(null) }
@@ -103,7 +105,7 @@ fun RouteScreen(
                 )
                 Spacer(Modifier.width(12.dp))
                 OpenDashChip(
-                    if (routeState.isResolving) "Resolving link…" else "Shared from Google Maps",
+                    if (routeState.isResolving) "Resolving link…" else "Destino / Navegacao",
                     tone = if (routeState.isResolving) ChipTone.Gold else ChipTone.Neutral,
                     icon = OpenDashIcons.Share,
                     modifier = Modifier.background(Color(0xB30D0F11), CircleShape),
@@ -133,6 +135,23 @@ fun RouteScreen(
 
             Spacer(Modifier.height(12.dp))
 
+            OutlinedTextField(
+                value = destinationQuery,
+                onValueChange = { destinationQuery = it },
+                label = { Text("Buscar destino ou endereco") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            OpenDashBtn(
+                label = "Buscar destino",
+                onClick = { routeViewModel.searchDestination(destinationQuery) },
+                icon = OpenDashIcons.Navi,
+                enabled = destinationQuery.isNotBlank() && !routeState.isResolving && !routeState.routing,
+                modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp),
+            )
+            if (dest != null && dest.lat == null && !routeState.isResolving) {
+                Text("Destino nao localizado. Tente um endereco completo.", color = TextMid, fontSize = 12.sp)
+            }
             Eyebrow("Destination", Modifier.padding(bottom = 6.dp))
 
             Row(verticalAlignment = Alignment.Top) {

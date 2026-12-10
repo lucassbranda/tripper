@@ -80,6 +80,21 @@ class RouteViewModel(app: Application) : AndroidViewModel(app) {
         computeRoute(loc.lat, loc.lng)
     }
 
+    fun searchDestination(query: String) {
+        val name = query.trim()
+        if (name.isBlank() || _state.value.isResolving) return
+        _state.value = RouteState(destination = SharedLocation(name = name), isResolving = true)
+        viewModelScope.launch {
+            val coords = geocode(name)
+            if (_state.value.destination?.name != name || !_state.value.isResolving) return@launch
+            _state.value = RouteState(
+                destination = SharedLocation(name = name, lat = coords?.first, lng = coords?.second),
+                isResolving = false,
+            )
+            if (coords != null) computeRoute(coords.first, coords.second)
+        }
+    }
+
     fun handleSharedText(text: String) {
         val loc = LocationParser.parse(text)
         _state.value = RouteState(
