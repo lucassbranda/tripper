@@ -56,6 +56,7 @@ fun RouteScreen(
         com.example.opendash.dash.nav.VoiceMode.FULL  -> "Full TTS"
     }
     var destinationQuery by remember { mutableStateOf(dest?.name.orEmpty()) }
+    var editingDestination by remember { mutableStateOf(false) }
     val focus = androidx.compose.ui.platform.LocalFocusManager.current
     var sent by remember { mutableStateOf(false) }
     var showSave by remember { mutableStateOf(false) }
@@ -63,15 +64,26 @@ fun RouteScreen(
 
     fun startSelectedRoute() {
         val selected = routeState.route ?: return
-        if (sent || routeState.routing || routeState.isResolving) return
+        if (sent || editingDestination || routeState.routing || routeState.isResolving) return
         sent = true
         onSentToDash(destName, selected)
     }
 
     Column(Modifier.fillMaxSize()) {
         Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)) {
-            OutlinedTextField(value = destinationQuery, onValueChange = { destinationQuery = it }, label = { Text("Buscar endereço ou destino") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-            OpenDashBtn("Buscar destino", onClick = { focus.clearFocus(); routeViewModel.searchDestination(destinationQuery) }, icon = OpenDashIcons.Search, enabled = destinationQuery.isNotBlank() && !routeState.isResolving, modifier = Modifier.fillMaxWidth().padding(top = 6.dp))
+            OutlinedTextField(value = destinationQuery, onValueChange = { destinationQuery = it; editingDestination = true }, label = { Text("Buscar endereço ou destino") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+            Column(Modifier.heightIn(max = 220.dp).verticalScroll(rememberScrollState())) {
+            DestinationAutocomplete(destinationQuery, editingDestination) { result ->
+                editingDestination = false
+                destinationQuery = result.name
+                focus.clearFocus()
+                routeViewModel.chooseSearchResult(result)
+            }
+            }
+            OpenDashBtn("Buscar destino", onClick = { editingDestination = false; focus.clearFocus(); routeViewModel.searchDestination(destinationQuery) }, icon = OpenDashIcons.Search, enabled = destinationQuery.isNotBlank() && !routeState.isResolving, modifier = Modifier.fillMaxWidth().padding(top = 6.dp))
+        }
+        if (editingDestination && destinationQuery.trim().length >= 4) {
+            Text("Escolha uma sugestão ou toque em Buscar destino.", color = TextMid, fontSize = 12.sp, modifier = Modifier.padding(horizontal = 16.dp))
         }
         // Map preview (top 46%)
         Box(
@@ -177,7 +189,7 @@ fun RouteScreen(
                 }
                 Text("Azul: rota escolhida. Cinza: alternativas disponíveis.", color = TextMid, fontSize = 12.sp)
                 OpenDashBtn("Iniciar navegação", onClick = { startSelectedRoute() }, icon = OpenDashIcons.Navi,
-                    enabled = !sent && !routeState.routing, modifier = Modifier.fillMaxWidth().padding(vertical = 12.dp))
+                    enabled = !sent && !editingDestination && !routeState.routing, modifier = Modifier.fillMaxWidth().padding(vertical = 12.dp))
             }
             Eyebrow("Destino", Modifier.padding(bottom = 6.dp))
 
@@ -274,7 +286,7 @@ fun RouteScreen(
                 icon = if (sent) OpenDashIcons.Check else OpenDashIcons.Navi,
                 variant = if (sent) BtnVariant.Secondary else BtnVariant.Primary,
                 size = BtnSize.Lg,
-                enabled = !sent && canStart && routeState.route != null && !routeState.routing,
+                enabled = !sent && !editingDestination && canStart && routeState.route != null && !routeState.routing,
                 modifier = Modifier.fillMaxWidth(),
             )
 

@@ -128,6 +128,11 @@ fun SettingsScreen(
             }
             Text("Conecte normalmente primeiro. Ative após o mapa aparecer. Desative para retomar o mapa sem reconectar.", color = TextMid, fontSize = 12.sp)
         }
+        SectionLabel("Busca e mapas gratuitos")
+        SettingsGroup(padding = 14.dp) {
+            Text("Busca: Photon. Rotas: OSRM. Mapas: OpenStreetMap / OpenFreeMap.", color = TextHi, fontSize = 13.sp)
+            Text("© OpenStreetMap contributors — openstreetmap.org/copyright. As buscas enviam o texto digitado ao Photon; rotas enviam origem e destino ao OSRM. Serviços públicos sem garantia de disponibilidade.", color = TextMid, fontSize = 12.sp)
+        }
         SectionLabel("Mapa")
         SettingsGroup(padding = 14.dp) {
             Text(if (dash.headingUp) "Orientação: sentido da viagem" else "Orientação: norte para cima", color = TextHi)

@@ -44,6 +44,7 @@ class RouteViewModel(app: Application) : AndroidViewModel(app) {
     private val _state = MutableStateFlow(RouteState())
     val state = _state.asStateFlow()
 
+    private var searchRequest = 0L
     private var routeRequest = 0L
     private var routeJob: kotlinx.coroutines.Job? = null
     private val lm = app.getSystemService(Context.LOCATION_SERVICE) as LocationManager
@@ -79,6 +80,7 @@ class RouteViewModel(app: Application) : AndroidViewModel(app) {
 
     /** Load a saved destination into the route preview (compute route; stay on the page). */
     fun selectSaved(loc: com.example.opendash.data.SavedLocation) {
+        searchRequest++; routeRequest++; routeJob?.cancel()
         _state.value = RouteState(
             destination = SharedLocation(name = loc.name, lat = loc.lat, lng = loc.lng),
             isResolving = false,
@@ -90,9 +92,12 @@ class RouteViewModel(app: Application) : AndroidViewModel(app) {
     fun searchDestination(query: String) {
         val name = query.trim()
         if (name.isBlank()) return
+        val request = ++searchRequest
+        routeRequest++; routeJob?.cancel()
         _state.value = RouteState(destination = SharedLocation(name = name), isResolving = true)
         viewModelScope.launch {
-            val results = withContext(Dispatchers.IO) {
+            val suggestions = com.example.opendash.dash.nav.DestinationSearch.search(name)
+            val results = suggestions.ifEmpty { withContext(Dispatchers.IO) {
                 try {
                     if (!Geocoder.isPresent()) emptyList() else
                         Geocoder(getApplication(), Locale.getDefault()).getFromLocationName(name, 5)
@@ -104,8 +109,8 @@ class RouteViewModel(app: Application) : AndroidViewModel(app) {
                                 )
                             }.distinctBy { it.lat to it.lng }
                 } catch (_: Exception) { emptyList<SharedLocation>() }
-            }
-            if (_state.value.destination?.name != name || !_state.value.isResolving) return@launch
+            } }
+            if (request != searchRequest || _state.value.destination?.name != name || !_state.value.isResolving) return@launch
             _state.value = RouteState(
                 destination = SharedLocation(name = name),
                 searchResults = results,
@@ -117,11 +122,14 @@ class RouteViewModel(app: Application) : AndroidViewModel(app) {
     fun chooseSearchResult(result: SharedLocation) {
         val lat = result.lat ?: return
         val lng = result.lng ?: return
+        searchRequest++
         _state.value = RouteState(destination = result)
         computeRoute(lat, lng)
     }
 
     fun handleSharedText(text: String) {
+        val request = ++searchRequest
+        routeRequest++; routeJob?.cancel()
         val loc = LocationParser.parse(text)
         _state.value = RouteState(
             destination = loc,
@@ -145,6 +153,7 @@ class RouteViewModel(app: Application) : AndroidViewModel(app) {
                 val resolved = loc.copy(
                     name = name, lat = coords?.first, lng = coords?.second, needsExpansion = false,
                 )
+                if (request != searchRequest) return@launch
                 _state.value = _state.value.copy(destination = resolved, isResolving = false)
                 if (coords != null) computeRoute(coords.first, coords.second)
                 else DebugLog.w(TAG) { "No coords for '$name' (url+geocode both empty)" }
@@ -216,7 +225,7 @@ class RouteViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun onNavigated() { _state.value = _state.value.copy(pendingNavigate = false) }
-    fun clear() { routeRequest++; routeJob?.cancel(); _state.value = RouteState() }
+    fun clear() { searchRequest++; routeRequest++; routeJob?.cancel(); _state.value = RouteState() }
 
     private fun fmtKm(m: Double) = if (m < 1000) "${m.toInt()} m" else "%.1f km".format(m / 1000.0)
     private fun fmtDuration(sec: Double): String {

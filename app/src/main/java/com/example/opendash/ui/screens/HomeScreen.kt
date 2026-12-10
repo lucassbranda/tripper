@@ -27,18 +27,27 @@ fun HomeScreen(
 ) {
     val saved by routeViewModel.saved.collectAsState()
     var query by rememberSaveable { mutableStateOf("") }
+    var editingDestination by remember { mutableStateOf(false) }
     val focus = LocalFocusManager.current
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(18.dp)) {
         ScreenHeader(title = "Himalayan Connect", eyebrow = "450 • v${BuildConfig.VERSION_NAME}")
         Eyebrow("Para onde vamos?")
         Spacer(Modifier.height(8.dp))
         OutlinedTextField(
-            value = query, onValueChange = { query = it },
+            value = query, onValueChange = { query = it; editingDestination = true },
             label = { Text("Digite um endereço ou local") },
             singleLine = true, modifier = Modifier.fillMaxWidth(),
         )
+        DestinationAutocomplete(query, editingDestination) { result ->
+            editingDestination = false
+            query = result.name
+            focus.clearFocus()
+            routeViewModel.chooseSearchResult(result)
+            onNavigate("route")
+        }
         Spacer(Modifier.height(10.dp))
         OpenDashBtn("Buscar destino", onClick = {
+            editingDestination = false
             focus.clearFocus()
             routeViewModel.searchDestination(query)
             onNavigate("route")

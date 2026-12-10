@@ -32,23 +32,16 @@ import java.util.concurrent.ConcurrentHashMap
 class TileProvider(context: Context, private val scope: CoroutineScope) {
     companion object {
         private const val TAG = "TileProvider"
-        // Actual Google Maps roadmap tiles (the colours/contrast the rider wants —
-        // distinct building fills, clear white roads). This is Google's tile endpoint;
-        // it's used here for a PERSONAL, single-user, non-distributed build. The
-        // compliant alternative for any public release is Google's Map Tiles API
-        // (session token + the existing MAPS_API_KEY). Format args: (z, x, y).
-        private const val URL_TEMPLATE =
-            "https://mt1.google.com/vt/lyrs=m&hl=en&z=%d&x=%d&y=%d"
-        // Browser-like UA so the tile endpoint serves us normally.
-        private const val USER_AGENT =
-            "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Mobile Safari/537.36"
-        private const val MAX_PREFETCH_TILES = 600
+        // Standard public OSM raster tiles: interactive personal use only.
+        private const val URL_TEMPLATE = "https://tile.openstreetmap.org/%d/%d/%d.png"
+        private const val USER_AGENT = "HimalayanConnect450/0.12 (+https://github.com/lucassbranda/tripper)"
+        private const val DEFAULT_CACHE_MS = 7L * 24 * 60 * 60 * 1000
         private const val MIN_FETCH_GAP_MS = 60L // be gentle on OSM + the radio
     }
 
     private val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
     // Cache dir per tile source so a source switch doesn't serve stale tiles.
-    private val diskDir = File(context.cacheDir, "tiles_gmaps").apply { mkdirs() }
+    private val diskDir = File(context.cacheDir, "tiles_osm_v1").apply { mkdirs() }
     private val memory = LruCache<String, Bitmap>(120)
     private val inflight = ConcurrentHashMap.newKeySet<String>()
     private val tileVersion = java.util.concurrent.atomic.AtomicLong()
@@ -59,6 +52,7 @@ class TileProvider(context: Context, private val scope: CoroutineScope) {
 
     /** Non-blocking: returns the cached tile, else kicks off async load. */
     fun get(z: Int, x: Int, y: Int): Bitmap? {
+        if (z > 19) { val shift = z - 19; get(19, x shr shift, y shr shift); return null }
         val max = 1 shl z
         if (y < 0 || y >= max) return null
         val xw = ((x % max) + max) % max
@@ -74,7 +68,7 @@ class TileProvider(context: Context, private val scope: CoroutineScope) {
                     // Standard map tiles (Google-Maps-like look). No per-tile filter — also the cheapest path.
                     permits.acquire()
                     try {
-                        val raw = loadDisk(key) ?: fetch(z, xw, y, key)
+                        val raw = loadDisk(key) ?: fetch(z, xw, y, key) ?: loadDisk(key, allowStale = true)
                         if (raw != null) {
                             memory.put(key, raw); retryAfter.remove(key); tileVersion.incrementAndGet()
                         } else {
@@ -100,21 +94,20 @@ class TileProvider(context: Context, private val scope: CoroutineScope) {
 
     // Foreground viewport requests always win. Route-wide bulk downloads were
     // contending with live tiles and route requests. Keep only a local warmup.
-    fun prefetch(lat: Double, lng: Double, fromLat: Double? = null, fromLng: Double? = null) {
-        val originLat = fromLat ?: lat
-        val originLng = fromLng ?: lng
-        val z = 18
-        get(z, Mercator.lngToTileX(originLng, z).toInt(), Mercator.latToTileY(originLat, z).toInt())
-    }
-    fun prefetchRoute(route: List<GeoPoint>) { /* live viewport loads on demand */ }
+    // Public OSM policy prohibits proactive/bulk tile downloads. Only visible tiles.
+    fun prefetch(lat: Double, lng: Double, fromLat: Double? = null, fromLng: Double? = null) { }
+    fun prefetchRoute(route: List<GeoPoint>) { }
 
     // ── Internals ─────────────────────────────────────────────────────────
 
     private fun diskFile(key: String) = File(diskDir, key.replace('/', '_') + ".png")
 
-    private fun loadDisk(key: String): Bitmap? {
+    private fun expiryFile(key: String) = File(diskDir, key.replace('/', '_') + ".expiry")
+    private fun loadDisk(key: String, allowStale: Boolean = false): Bitmap? {
         val f = diskFile(key)
         if (!f.exists()) return null
+        val expiry = runCatching { expiryFile(key).readText().toLong() }.getOrDefault(f.lastModified() + DEFAULT_CACHE_MS)
+        if (!allowStale && System.currentTimeMillis() >= expiry) return null
         return BitmapFactory.decodeFile(f.absolutePath)
     }
 
@@ -136,10 +129,19 @@ class TileProvider(context: Context, private val scope: CoroutineScope) {
             conn.setRequestProperty("User-Agent", USER_AGENT)
             conn.connectTimeout = 4_000
             conn.readTimeout = 5_000
-            val bytes = conn.inputStream.use { it.readBytes() }
-            conn.disconnect()
-            diskFile(key).writeBytes(bytes)
-            BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+            try {
+                val bytes = conn.inputStream.use { it.readBytes() }
+                val bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: return null
+                val control = conn.getHeaderField("Cache-Control").orEmpty()
+                if (!control.contains("no-store", ignoreCase = true)) {
+                    val maxAge = Regex("max-age=(\\d+)", RegexOption.IGNORE_CASE).find(control)?.groupValues?.get(1)?.toLongOrNull()
+                    val nowMs = System.currentTimeMillis()
+                    val expiry = maxAge?.let { nowMs + it * 1000L } ?: conn.getHeaderFieldDate("Expires", nowMs + DEFAULT_CACHE_MS)
+                    diskFile(key).writeBytes(bytes)
+                    expiryFile(key).writeText(expiry.toString())
+                }
+                bitmap
+            } finally { conn.disconnect() }
         } catch (e: Exception) {
             DebugLog.w(TAG) { "Tile $key fetch failed: ${e.message}" }
             null

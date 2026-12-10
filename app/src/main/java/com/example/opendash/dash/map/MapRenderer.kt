@@ -79,6 +79,9 @@ class MapRenderer(private val tiles: TileProvider) {
         textAlign = Paint.Align.CENTER
     }
 
+    private val attributionPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.rgb(35, 40, 45); textSize = 11f; textAlign = Paint.Align.CENTER }
+    private val attributionBg = Paint().apply { color = Color.argb(225, 255, 255, 255) }
+
     // Reused across frames
     private val routePath = Path()
     private val parentSrc = Rect()
@@ -271,6 +274,12 @@ class MapRenderer(private val tiles: TileProvider) {
             canvas.drawRoundRect(pillRect, radius, radius, etaBorderPaint)
             canvas.drawText(label, center, top + 6f - font.ascent, gpsPillText)
         }
+
+        val credit = "© OpenStreetMap contributors"
+        val creditW = attributionPaint.measureText(credit) + 12f
+        val creditX = w / 2f
+        canvas.drawRoundRect(creditX-creditW/2, h-22f, creditX+creditW/2, h-5f, 4f, 4f, attributionBg)
+        canvas.drawText(credit, creditX, h-10f, attributionPaint)
 
         // No other on-map text overlays — the dash's own widgets show name/turn, and the
         // round bezel clips anything near the top edge.
