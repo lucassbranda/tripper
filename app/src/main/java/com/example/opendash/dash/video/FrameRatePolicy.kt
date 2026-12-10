@@ -14,6 +14,7 @@ enum class FrameRateMode(val maxFps: Int, val bitrate: Int) {
 }
 
 object FrameRatePolicy {
+    fun lower(mode: FrameRateMode): FrameRateMode = FrameRateMode.entries.filter { it.maxFps < mode.maxFps }.maxByOrNull { it.maxFps } ?: FrameRateMode.COMPATIBILITY
     fun target(mode: FrameRateMode, movingOrInteracting: Boolean, thermal: String): Int {
         if (!movingOrInteracting) return 2
         val thermalCap = when (thermal) {

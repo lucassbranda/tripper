@@ -33,7 +33,7 @@ import com.example.opendash.viewmodel.RouteViewModel
 @Composable
 fun RouteScreen(
     onBack: () -> Unit,
-    onSentToDash: (String) -> Unit,
+    onSentToDash: (String, com.example.opendash.dash.nav.Route) -> Unit,
     routeViewModel: RouteViewModel = viewModel(),
 ) {
     val routeState by routeViewModel.state.collectAsState()
@@ -61,11 +61,11 @@ fun RouteScreen(
     var showSave by remember { mutableStateOf(false) }
     var editing by remember { mutableStateOf<com.example.opendash.data.SavedLocation?>(null) }
 
-    LaunchedEffect(sent) {
-        if (sent) {
-            kotlinx.coroutines.delay(650)
-            onSentToDash(destName)
-        }
+    fun startSelectedRoute() {
+        val selected = routeState.route ?: return
+        if (sent || routeState.routing || routeState.isResolving) return
+        sent = true
+        onSentToDash(destName, selected)
     }
 
     Column(Modifier.fillMaxSize()) {
@@ -77,7 +77,7 @@ fun RouteScreen(
         Box(
             Modifier
                 .fillMaxWidth()
-                .fillMaxHeight(0.32f)
+                .fillMaxHeight(0.42f)
                 .background(MapBase),
         ) {
             // Real Google Maps preview — destination pin + route line.
@@ -86,6 +86,7 @@ fun RouteScreen(
                 riderLng = null,
                 dest = dest?.let { d -> if (d.lat != null && d.lng != null) d.lat to d.lng else null },
                 routePoints = routeState.route?.geometry.orEmpty(),
+                alternativePaths = routeState.alternatives.filterIndexed { index, _ -> index != routeState.selectedIndex }.map { it.geometry },
                 hasLocationPermission = true,
                 fitRoute = true,
                 modifier = Modifier.fillMaxSize(),
@@ -151,9 +152,32 @@ fun RouteScreen(
                 }
                 Spacer(Modifier.height(12.dp))
             }
-            if (dest?.lat != null && dest.lng != null && !routeState.isResolving) {
-                OpenDashBtn("Iniciar navegação", onClick = { sent = true }, icon = OpenDashIcons.Navi,
-                    enabled = !sent, modifier = Modifier.fillMaxWidth().padding(bottom = 12.dp))
+            routeState.routeError?.let {
+                Text(it, color = TextMid, fontSize = 13.sp)
+                OpenDashBtn("Tentar calcular novamente", onClick = { routeViewModel.retryRoute() }, modifier = Modifier.fillMaxWidth())
+            }
+            if (routeState.routing) Text("Calculando opções de trajeto…", color = TextMid, fontSize = 13.sp)
+            if (routeState.alternatives.isNotEmpty()) {
+                Eyebrow("Escolha o trajeto")
+                routeState.alternatives.forEachIndexed { index, r ->
+                    val selected = routeState.selectedIndex == index
+                    val minutes = kotlin.math.ceil(r.totalSeconds / 60.0).toInt()
+                    val duration = if (minutes >= 60) "${minutes/60}h ${minutes%60} min" else "$minutes min"
+                    Row(Modifier.fillMaxWidth().padding(vertical = 4.dp)
+                        .clip(RoundedCornerShape(16.dp)).background(Surf1)
+                        .border(2.dp, if (selected) Color(0xFF4285F4) else Line, RoundedCornerShape(16.dp))
+                        .clickable { routeViewModel.selectRoute(index) }.padding(10.dp),
+                        verticalAlignment = Alignment.CenterVertically) {
+                        androidx.compose.material3.RadioButton(selected = selected, onClick = { routeViewModel.selectRoute(index) })
+                        Column(Modifier.weight(1f)) {
+                            Text(duration + "  •  %.1f km".format(r.totalMeters / 1000.0), color = TextHi, fontSize = 17.sp, fontWeight = FontWeight.Bold)
+                            Text(if (index == 0) "Mais rápida (estimativa)" else "Alternativa ${index + 1}", color = TextMid, fontSize = 12.sp)
+                        }
+                    }
+                }
+                Text("Azul: rota escolhida. Cinza: alternativas disponíveis.", color = TextMid, fontSize = 12.sp)
+                OpenDashBtn("Iniciar navegação", onClick = { startSelectedRoute() }, icon = OpenDashIcons.Navi,
+                    enabled = !sent && !routeState.routing, modifier = Modifier.fillMaxWidth().padding(vertical = 12.dp))
             }
             Eyebrow("Destino", Modifier.padding(bottom = 6.dp))
 
@@ -246,11 +270,11 @@ fun RouteScreen(
                     routeState.routing     -> "Finding route…"
                     else                   -> "Iniciar navegação"
                 },
-                onClick = { sent = true },
+                onClick = { startSelectedRoute() },
                 icon = if (sent) OpenDashIcons.Check else OpenDashIcons.Navi,
                 variant = if (sent) BtnVariant.Secondary else BtnVariant.Primary,
                 size = BtnSize.Lg,
-                enabled = !sent && canStart,
+                enabled = !sent && canStart && routeState.route != null && !routeState.routing,
                 modifier = Modifier.fillMaxWidth(),
             )
 

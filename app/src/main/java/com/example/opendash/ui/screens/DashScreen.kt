@@ -259,8 +259,10 @@ fun DashScreen(vm: DashViewModel = viewModel()) {
             Text("Painel: ${ui.nativeDisplayMode}" + if (ui.projectionPaused) " • mapa pausado" else "", color = TextMid, fontSize = 12.sp)
             Text("FPS alvo: ${ui.targetFps} / ${ui.activeFps} | Zoom: ${ui.mapZoom}", color = TextMid, fontSize = 12.sp)
             Text("Codificado: %.1f | Confirmado: %.1f FPS".format(ui.effectiveFps, ui.decodedFps), color = TextMid, fontSize = 12.sp)
+            Text("Processamento: %.1f ms/quadro • idade GPS: %s ms".format(ui.frameWorkMs, ui.gpsAgeMs?.toString() ?: "—"), color = TextMid, fontSize = 12.sp)
             ui.fpsNotice?.let { Text(it, color = Warn, fontSize = 12.sp) }
         }
+        ui.navigationNotice?.let { Text(it, color = Gold, fontSize = 14.sp) }
         if (ui.recalculating) Text("Recalculando rota…", color = Gold, fontSize = 13.sp)
         ui.lastButton?.let { Text("Joystick: $it", color = TextMid, fontSize = 11.sp) }
 

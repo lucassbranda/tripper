@@ -97,7 +97,8 @@ class DashSession(private val scope: CoroutineScope) {
     fun updateNavInfo(
         maneuver: Int, primaryDist: Int, primaryUnit: Int,
         totalDist: Int, totalUnit: Int, etaHHMM: String? = null,
-    ) {
+    ) = synchronized(projectionLock) {
+        if (!navChromeEnabled || destinationName == "OpenDash") return@synchronized
         navManeuver = maneuver
         navPrimaryDist = primaryDist
         navPrimaryUnit = primaryUnit
@@ -105,7 +106,6 @@ class DashSession(private val scope: CoroutineScope) {
         navTotalUnit = totalUnit
         navEta = etaHHMM
         navActive = true
-        navChromeEnabled = true
     }
 
     /**
@@ -196,13 +196,13 @@ class DashSession(private val scope: CoroutineScope) {
         }
     }
 
-    fun updateRouteCard(name: String) {
+    fun updateRouteCard(name: String) = synchronized(projectionLock) {
         val previousChrome = navChromeEnabled
         destinationName = name.ifBlank { "OpenDash" }
         navActive = false
         navChromeEnabled = destinationName != "OpenDash"
-        val sock = socket ?: return
-        if (_state.value != DashState.READY && _state.value != DashState.STREAMING) return
+        val sock = socket ?: return@synchronized
+        if (_state.value != DashState.READY && _state.value != DashState.STREAMING) return@synchronized
         routeTransitionJob?.cancel()
         if (navChromeEnabled) {
             // Free map -> guidance previously sent only a route card. Enter the
@@ -226,6 +226,7 @@ class DashSession(private val scope: CoroutineScope) {
                     if (sock !== socket) return@launch
                     sock.send(DashCommands.projectionStop())
                     sock.send(DashCommands.projectionOff())
+                    sock.send(DashCommands.routeCard("", projectionOn = false))
                     if (!projectionPaused) {
                         sock.send(DashCommands.projectionFrame())
                         sock.send(DashCommands.projectionOn())

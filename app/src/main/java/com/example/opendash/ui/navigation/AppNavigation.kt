@@ -167,11 +167,12 @@ fun AppNavigation(
                     RouteScreen(
                         routeViewModel = routeViewModel,
                         onBack = { navigateHome() },
-                        onSentToDash = { destName ->
+                        onSentToDash = { destName, selectedRoute ->
                             dashViewModel.setDestination(
                                 name = destName,
                                 lat  = routeState.destination?.lat,
                                 lng  = routeState.destination?.lng,
+                                selectedRoute = selectedRoute,
                             )
                             // Start navigation: open the dash view and begin the
                             // WiFi → auth → stream flow (no-op if already streaming).

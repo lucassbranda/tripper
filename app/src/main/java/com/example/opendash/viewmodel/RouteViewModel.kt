@@ -30,6 +30,9 @@ data class RouteState(
     val searchError: String? = null,
     // Real routing results
     val route: Route? = null,
+    val alternatives: List<Route> = emptyList(),
+    val selectedIndex: Int = 0,
+    val routeError: String? = null,
     val routing: Boolean = false,
     val distanceText: String? = null,   // "218 km"
     val durationText: String? = null,   // "4h 50m"
@@ -41,6 +44,8 @@ class RouteViewModel(app: Application) : AndroidViewModel(app) {
     private val _state = MutableStateFlow(RouteState())
     val state = _state.asStateFlow()
 
+    private var routeRequest = 0L
+    private var routeJob: kotlinx.coroutines.Job? = null
     private val lm = app.getSystemService(Context.LOCATION_SERVICE) as LocationManager
     private val repo = com.example.opendash.data.SyncRepository.get(app)
 
@@ -170,32 +175,50 @@ class RouteViewModel(app: Application) : AndroidViewModel(app) {
 
     @SuppressLint("MissingPermission")
     private fun computeRoute(destLat: Double, destLng: Double) {
+        routeJob?.cancel()
+        val request = ++routeRequest
         val origin = runCatching {
             lm.getLastKnownLocation(LocationManager.GPS_PROVIDER)
                 ?: lm.getLastKnownLocation(LocationManager.NETWORK_PROVIDER)
-        }.getOrNull() ?: return
-
-        _state.value = _state.value.copy(routing = true)
-        viewModelScope.launch {
-            val r = Router.route(
+        }.getOrNull()
+        if (origin == null) {
+            _state.value = _state.value.copy(routing = false, routeError = "Sem posição GPS. Ative a localização e tente novamente.")
+            return
+        }
+        _state.value = _state.value.copy(routing = true, routeError = null, route = null, alternatives = emptyList(), selectedIndex = 0)
+        routeJob = viewModelScope.launch {
+            val options = Router.alternatives(
                 GeoPoint(origin.latitude, origin.longitude),
                 GeoPoint(destLat, destLng),
             )
-            if (_state.value.destination?.lat != destLat || _state.value.destination?.lng != destLng) return@launch
+            if (request != routeRequest || _state.value.destination?.lat != destLat || _state.value.destination?.lng != destLng) return@launch
+            val r = options.firstOrNull()
             _state.value = if (r != null) _state.value.copy(
+                alternatives = options, selectedIndex = 0, routeError = null,
                 route = r,
                 routing = false,
                 distanceText = fmtKm(r.totalMeters),
                 durationText = fmtDuration(r.totalSeconds),
                 etaText = fmtEta(r.totalSeconds),
-            ) else _state.value.copy(routing = false)
+            ) else _state.value.copy(routing = false, routeError = "Não foi possível calcular a rota. Confira a internet e tente novamente.")
         }
     }
 
-    fun onNavigated() { _state.value = _state.value.copy(pendingNavigate = false) }
-    fun clear() { _state.value = RouteState() }
+    fun selectRoute(index: Int) {
+        val r = _state.value.alternatives.getOrNull(index) ?: return
+        _state.value = _state.value.copy(selectedIndex = index, route = r, distanceText = fmtKm(r.totalMeters), durationText = fmtDuration(r.totalSeconds), etaText = fmtEta(r.totalSeconds))
+    }
 
-    private fun fmtKm(m: Double) = "%.0f km".format(m / 1000.0)
+    fun retryRoute() {
+        val d = _state.value.destination ?: return
+        val lat = d.lat ?: return; val lng = d.lng ?: return
+        computeRoute(lat, lng)
+    }
+
+    fun onNavigated() { _state.value = _state.value.copy(pendingNavigate = false) }
+    fun clear() { routeRequest++; routeJob?.cancel(); _state.value = RouteState() }
+
+    private fun fmtKm(m: Double) = if (m < 1000) "${m.toInt()} m" else "%.1f km".format(m / 1000.0)
     private fun fmtDuration(sec: Double): String {
         val total = (sec / 60.0).toInt()
         return if (total >= 60) "${total / 60}h ${total % 60}m" else "${total}m"

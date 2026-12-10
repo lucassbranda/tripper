@@ -17,9 +17,13 @@ object Router {
     private const val BASE = "https://router.project-osrm.org/route/v1/driving"
     private const val UA = "OpenDash/1.1 (personal motorcycle nav; single user)"
 
-    suspend fun route(from: GeoPoint, to: GeoPoint): Route? = withContext(Dispatchers.IO) {
+    suspend fun route(from: GeoPoint, to: GeoPoint): Route? = routes(from, to, false).firstOrNull()
+
+    suspend fun alternatives(from: GeoPoint, to: GeoPoint): List<Route> = routes(from, to, true)
+
+    private suspend fun routes(from: GeoPoint, to: GeoPoint, alternatives: Boolean): List<Route> = withContext(Dispatchers.IO) {
         val url = "$BASE/${from.lng},${from.lat};${to.lng},${to.lat}" +
-                "?overview=full&geometries=polyline&steps=true&annotations=false"
+                "?overview=full&geometries=polyline&steps=true&annotations=false&alternatives=$alternatives"
         try {
             val conn = (URL(url).openConnection() as HttpURLConnection).apply {
                 setRequestProperty("User-Agent", UA)
@@ -31,19 +35,21 @@ object Router {
             parse(body)
         } catch (e: Exception) {
             DebugLog.w(TAG) { "route() failed: ${e.message}" }
-            null
+            emptyList()
         }
     }
 
-    private fun parse(json: String): Route? {
+    private fun parse(json: String): List<Route> {
         val root = JSONObject(json)
         if (root.optString("code") != "Ok") {
             DebugLog.w(TAG) { "OSRM code=${root.optString("code")}" }
-            return null
+            return emptyList()
         }
-        val routes = root.optJSONArray("routes") ?: return null
-        if (routes.length() == 0) return null
-        val r0 = routes.getJSONObject(0)
+        val routes = root.optJSONArray("routes") ?: return emptyList()
+        return (0 until minOf(routes.length(), 3)).mapNotNull { index -> parseRoute(routes.getJSONObject(index)) }.sortedBy { it.totalSeconds }
+    }
+
+    private fun parseRoute(r0: JSONObject): Route? {
 
         val geometry = PolylineCodec.decode(r0.getString("geometry"))
         if (geometry.size < 2) return null

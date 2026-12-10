@@ -103,7 +103,7 @@ class TileProvider(context: Context, private val scope: CoroutineScope) {
     fun prefetch(lat: Double, lng: Double, fromLat: Double? = null, fromLng: Double? = null) {
         val originLat = fromLat ?: lat
         val originLng = fromLng ?: lng
-        val z = 19
+        val z = 18
         get(z, Mercator.lngToTileX(originLng, z).toInt(), Mercator.latToTileY(originLat, z).toInt())
     }
     fun prefetchRoute(route: List<GeoPoint>) { /* live viewport loads on demand */ }

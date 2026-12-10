@@ -58,6 +58,7 @@ fun OpenDashMap(
     navMode: Boolean = false,
     riderBearing: Float = 0f,
     requestedZoom: Int? = null,
+    alternativePaths: List<List<GeoPoint>> = emptyList(),
 ) {
     val context = LocalContext.current
     remember { MapLibre.getInstance(context) }
@@ -124,18 +125,25 @@ fun OpenDashMap(
         }
     }
 
-    // Redraw route + markers whenever the data or mode changes.
-    LaunchedEffect(styleReady, routePoints, dest, riderLat, riderLng, riderBearing, navMode) {
+    // Rebuild route lines only when the route changes, not every GPS update.
+    LaunchedEffect(styleReady, routePoints, alternativePaths) {
         if (destroyed) return@LaunchedEffect
         val lm = lineMgr ?: return@LaunchedEffect
-        val sm = symbolMgr ?: return@LaunchedEffect
-        lm.deleteAll(); sm.deleteAll()
+        lm.deleteAll()
+        alternativePaths.filter { it.size >= 2 }.forEach { path ->
+            lm.create(LineOptions().withLatLngs(path.map { LatLng(it.lat, it.lng) }).withLineColor("#9299A2").withLineWidth(5f))
+        }
         if (routePoints.size >= 2) {
             lm.create(
                 LineOptions().withLatLngs(routePoints.map { LatLng(it.lat, it.lng) })
                     .withLineColor("#4285F4").withLineWidth(5.5f)
             )
         }
+    }
+    LaunchedEffect(styleReady, dest, riderLat, riderLng, riderBearing, navMode) {
+        if (destroyed) return@LaunchedEffect
+        val sm = symbolMgr ?: return@LaunchedEffect
+        sm.deleteAll()
         dest?.let { sm.create(SymbolOptions().withLatLng(LatLng(it.first, it.second)).withIconImage(DEST_ICON).withIconSize(1.1f)) }
         if (navMode && riderLat != null && riderLng != null) {
             sm.create(
@@ -146,14 +154,14 @@ fun OpenDashMap(
     }
 
     // Camera control.
-    LaunchedEffect(styleReady, riderLat, riderLng, riderBearing, navMode, fitRoute, routePoints, requestedZoom) {
+    LaunchedEffect(styleReady, riderLat, riderLng, riderBearing, navMode, fitRoute, routePoints, alternativePaths, requestedZoom) {
         if (destroyed) return@LaunchedEffect
         val m = map ?: return@LaunchedEffect
         if (!styleReady) return@LaunchedEffect
         when {
             fitRoute && routePoints.size >= 2 -> {
                 val b = LatLngBounds.Builder()
-                routePoints.forEach { b.include(LatLng(it.lat, it.lng)) }
+                (routePoints + alternativePaths.flatten()).forEach { b.include(LatLng(it.lat, it.lng)) }
                 runCatching { m.animateCamera(CameraUpdateFactory.newLatLngBounds(b.build(), 110)) }
             }
             riderLat != null && riderLng != null -> {

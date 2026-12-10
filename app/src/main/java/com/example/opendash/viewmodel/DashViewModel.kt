@@ -49,6 +49,9 @@ data class DashUiState(
     val frameCount: Int = 0,
     val effectiveFps: Float = 0f,
     val decodedFps: Float = 0f,
+    val navigationNotice: String? = null,
+    val frameWorkMs: Float = 0f,
+    val gpsAgeMs: Long? = null,
     val requestedFps: Int = 4,
     val activeFps: Int = 0,
     val targetFps: Int = 0,
@@ -145,6 +148,13 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
     private val motion = com.example.opendash.dash.map.MotionInterpolator()
     private var lastTravelHeading = 0f
     private var lastThermalCheck = 0L
+    private val navigationLock = Any()
+    private var lastNavFix = Long.MIN_VALUE
+    private var lastNavRoute: Route? = null
+    private var lastNavGeneration = -1L
+    private var cachedNav: NavState? = null
+    private var arrivalFix = Long.MIN_VALUE
+    private var arrivalCount = 0
     private var lastFixTime = 0L
     @Volatile private var gpsStatus = GpsStatus.LOST
 
@@ -186,7 +196,7 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
     companion object {
         private const val MANUAL_IDLE_MS = 8_000L
         private const val FORCE_REDRAW_MS = 1_000L
-        private const val SMOOTH_TAU = 0.26      // camera smoothing time constant (s)
+        private const val SMOOTH_TAU = 0.10      // camera smoothing time constant (s)
         private const val FPS_MOVING = 4
         private const val FPS_IDLE = 2
         private const val BTN_CALL_ANSWER = 0x06
@@ -560,19 +570,20 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
         tiles.prefetch(lat, lng, loc?.latitude, loc?.longitude)
     }
 
-    fun setDestination(name: String, lat: Double?, lng: Double?) {
+    fun setDestination(name: String, lat: Double?, lng: Double?, selectedRoute: Route? = null) = synchronized(navigationLock) {
         navigationGeneration++
+        initialRouteJob?.cancel(); arrivalCount = 0; arrivalFix = Long.MIN_VALUE
         rerouteJob?.cancel(); rerouting = false; offRouteSince = 0L; lastRerouteAt = 0L
         lastInitialRouteAttempt = 0L
         _ui.update { it.copy(recalculating = false) }
         _ui.value = _ui.value.copy(
-            destinationName = name, hasRoute = false,
+            destinationName = name, hasRoute = selectedRoute != null, navigationNotice = null,
             destLatLng = if (lat != null && lng != null) lat to lng else null,
-            routePoints = emptyList(),
+            routePoints = selectedRoute?.geometry.orEmpty(),
         )
         destLat = lat
         destLng = lng
-        route = null
+        route = selectedRoute
         progressM = 0.0
         smoothEtaSec = 0.0; etaArrivalMs = 0L   // fresh ETA for the new route
         voice.resetTrip()   // fresh announcements for the new route
@@ -580,13 +591,16 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
         if (lat != null && lng != null) {
             val loc = location.lastKnown()
             tiles.prefetch(lat, lng, loc?.latitude, loc?.longitude)
-            fetchRoute(lat, lng)
+            if (selectedRoute == null) fetchRoute(lat, lng)
         }
     }
 
     /** Drop the destination/route → free roam. The map keeps streaming and follows the rider. */
-    fun exitNavigation() {
+    fun exitNavigation() { finishNavigation(false) }
+
+    private fun finishNavigation(arrived: Boolean) = synchronized(navigationLock) {
         navigationGeneration++
+        arrivalCount = 0; arrivalFix = Long.MIN_VALUE
         initialRouteJob?.cancel()
         rerouteJob?.cancel(); rerouting = false
         _ui.update { it.copy(recalculating = false) }
@@ -609,6 +623,7 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
             maneuver = null,
             offRoute = false,
             followMode = true,
+            navigationNotice = if (arrived) "Você chegou ao destino" else "Navegação finalizada",
         )
         session.updateRouteCard("OpenDash")   // dash card → name + 0.0 km, nav off
     }
@@ -706,7 +721,7 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
             encodedFrames.incrementAndGet()
             // Atomic update: this runs on the encoder's callback thread, concurrent with the
             // frame loop's _ui writes — a plain copy() read-modify-write would drop updates.
-            _ui.update { it.copy(frameCount = it.frameCount + 1) }
+            // Counters are published in diagnostic windows below.
         }
         encoder?.release()
         var activeMode = selectedMode
@@ -743,6 +758,7 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
             var fpsCount = 0
             var decodedAt = session.decodedFrames
             var lowAckWindows = 0
+            var workTotal = 0L; var workCount = 0
             var lastProjectionRevision = session.projectionRevision
             // The loop must NEVER die silently: the session's heartbeats keep the dash
             // connected, so a dead frame loop = frozen map with the connection "up".
@@ -804,6 +820,7 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
                 }
                 // Dynamic pacing: buttery while moving, throttled when stopped (power).
                 val now = android.os.SystemClock.elapsedRealtime()
+                workTotal += (now-frameStart).coerceAtLeast(0L); workCount++
                 if (now - fpsAt >= 2_000L) {
                     val count = encodedFrames.get()
                     val elapsed = now - fpsAt
@@ -815,11 +832,12 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
                     lowAckWindows = if (activeMode.maxFps > 4 && fastWindow && fps >= 4f && confirmed < fps * 0.45f) lowAckWindows + 1 else 0
                     if (lowAckWindows >= 3) {
                         // Reduce feed rate without altering control packets or restarting the dash session.
-                        activeMode = FrameRateMode.COMPATIBILITY
-                        _ui.update { it.copy(activeFps = 4, fpsNotice = "Painel não confirmou quadros suficientes; limite reduzido a 4 FPS.") }
+                        activeMode = FrameRatePolicy.lower(activeMode)
+                        _ui.update { it.copy(activeFps = activeMode.maxFps, fpsNotice = "Limite de envio reduzido a ${activeMode.maxFps} FPS por baixas confirmações do painel.") }
                         lowAckWindows = 0
                     }
-                    _ui.update { it.copy(effectiveFps = fps, decodedFps = confirmed) }
+                    _ui.update { it.copy(effectiveFps = fps, decodedFps = confirmed, frameCount = count, frameWorkMs = workTotal.toFloat()/workCount.coerceAtLeast(1)) }
+                    workTotal = 0L; workCount = 0
                 }
                 val fast = camMoving || now < interactionUntil
                 val target = if (session.projectionPaused) 0 else FrameRatePolicy.target(activeMode, fast, _ui.value.thermal)
@@ -831,7 +849,7 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /** Compute nav state, push nav-info to the dash, and redraw the frame only if it changed. */
-    private fun tick(render: Boolean = true) {
+    private fun tick(render: Boolean = true) = synchronized(navigationLock) {
         // Revert to follow mode after the rider stops nudging the joystick.
         if (!followMode && System.currentTimeMillis() - lastManualPanAt > MANUAL_IDLE_MS) {
             panX = 0f; panY = 0f; followMode = true
@@ -853,12 +871,16 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
         val heading = lastTravelHeading
         var offRoute = false
 
-        if (r != null && loc != null) {
-            val ns = trackProgress(r, GeoPoint(loc.latitude, loc.longitude))
+        if (r != null && loc != null && dLat != null && dLng != null) {
+            val fix = loc.elapsedRealtimeNanos
+            val newMatch = fix != lastNavFix || r !== lastNavRoute || navigationGeneration != lastNavGeneration || cachedNav == null
+            val ns = if (newMatch) trackProgress(r, GeoPoint(loc.latitude, loc.longitude)).also {
+                cachedNav = it; lastNavFix = fix; lastNavRoute = r; lastNavGeneration = navigationGeneration
+            } else cachedNav!!
             remainingM = ns.remainingM
             val headingKnown = loc.hasBearing() && loc.speed >= 1.5f
             val headingOff = headingKnown && angleDelta(loc.bearing, ns.heading) > 50f
-            val fresh = loc.accuracy <= 25f && System.currentTimeMillis() - loc.time <= 3_000L
+            val fresh = loc.accuracy <= 25f && (android.os.SystemClock.elapsedRealtime() - loc.elapsedRealtimeNanos / 1_000_000L) in 0L..3000L
             offRoute = fresh && (ns.snapDist > maxOf(45.0, loc.accuracy * 2.5) ||
                 (headingOff && ns.snapDist > maxOf(22.0, loc.accuracy * 1.5)))
             // NOTE: no marker snapping. Raw GPS is accurate; snapping to the route
@@ -871,7 +893,7 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
             // Smooth the ETA so it doesn't flicker every second with raw speed; recompute the
             // absolute arrival clock only every 5 s so "arrives 1:32 PM" stays steady.
             val rawEta = ns.remainingM / speed
-            smoothEtaSec = if (smoothEtaSec <= 0.0) rawEta else smoothEtaSec + (rawEta - smoothEtaSec) * 0.08
+            if (newMatch) smoothEtaSec = if (smoothEtaSec <= 0.0) rawEta else smoothEtaSec + (rawEta - smoothEtaSec) * 0.25
             etaSec = smoothEtaSec
             val nowMs = System.currentTimeMillis()
             if (etaArrivalMs == 0L || nowMs - lastArrivalCalcMs > 5_000) {
@@ -881,6 +903,7 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
             // Feed the dash's own turn-by-turn widget with CORRECT distances (next-turn
             // + total remaining) and real arrival time. Glyph stays CONTINUE until
             // other codes are verified.
+            if (newMatch) {
             val (pv, pu) = toDashDistance(ns.nextTurnM)
             val (tv, tu) = toDashDistance(ns.remainingM)
             val arrival = java.util.Calendar.getInstance().apply {
@@ -892,6 +915,16 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
             session.updateNavInfo(DashCommands.NAV_MANEUVER_CONTINUE, pv, pu, tv, tu, etaHHMM)
             // Spoken/chime turn guidance (no-op when voice mode is OFF).
             voice.maybeAnnounce(ns.nextManeuver, ns.nextTurnM, ns.remainingM)
+            }
+            // Two distinct fresh fixes near the requested or snapped destination.
+            if (fix != arrivalFix) {
+                arrivalFix = fix
+                val destDistance = GeoPoint.distMeters(GeoPoint(loc.latitude, loc.longitude), GeoPoint(dLat, dLng))
+                val nearEnd = r.destination?.let { GeoPoint.distMeters(GeoPoint(loc.latitude, loc.longitude), it) } ?: Double.MAX_VALUE
+                val freshFix = loc.accuracy <= 25f && (android.os.SystemClock.elapsedRealtime() - fix / 1_000_000L) in 0L..3000L
+                arrivalCount = if (freshFix && ns.remainingM <= 40.0 && minOf(destDistance, nearEnd) <= 30.0) arrivalCount + 1 else 0
+                if (arrivalCount >= 2) { finishNavigation(true); return@synchronized }
+            }
         } else if (loc != null && dLat != null && dLng != null) {
             remainingM = GeoPoint.distMeters(
                 GeoPoint(loc.latitude, loc.longitude), GeoPoint(dLat, dLng)
@@ -901,7 +934,7 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
         // Recompute the route if the rider has clearly left it for a few seconds.
         maybeReroute(offRoute, loc)
 
-        val fixAgeMs = loc?.let { System.currentTimeMillis() - it.time } ?: Long.MAX_VALUE
+        val fixAgeMs = loc?.let { (android.os.SystemClock.elapsedRealtime() - it.elapsedRealtimeNanos / 1_000_000L).coerceAtLeast(0L) } ?: Long.MAX_VALUE
         gpsStatus = when {
             loc == null || fixAgeMs > 4_000L -> GpsStatus.LOST
             loc.accuracy > 25f -> GpsStatus.WEAK
@@ -912,6 +945,7 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
         _ui.update { it.copy(
             hasGps = loc != null,
             gpsStatus = gpsStatus,
+            gpsAgeMs = fixAgeMs.takeIf { it != Long.MAX_VALUE }?.let { it / 100 * 100 },
             riderLat = matchedLat,
             riderLng = matchedLng,
             riderBearing = heading,
@@ -951,8 +985,9 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
         if (haveTarget) {
             if (!camInit) { camLat = targetLat; camLng = targetLng; camHdg = heading; camInit = true }
             else {
-                camLat += (targetLat - camLat) * a
-                camLng += (targetLng - camLng) * a
+                // Position is already smoothed by MotionInterpolator. Avoid a second lag filter.
+                camLat = targetLat
+                camLng = targetLng
                 val dh = (((heading - camHdg) % 360f) + 540f) % 360f - 180f  // shortest arc
                 camHdg += dh * a.toFloat()
             }
@@ -968,7 +1003,7 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
         val centerLng = if (haveTarget) camLng else 0.0
         val camHeading = if (haveTarget) camHdg else heading
 
-        if (!render) return
+        if (!render) return@synchronized
         val sig = buildString {
             if (isIdleWallpaperMode()) {
                 append("idle:${_ui.value.wallpaperPath}")
@@ -1188,13 +1223,16 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
 
         fun search(lo: Double, hi: Double): Match {
             var bestDist = Double.MAX_VALUE; var bestCum = progressM; var bestBearing = 0f; var bestProj = pos
-            for (i in 0 until geom.size - 1) {
-                if (cum[i + 1] < lo || cum[i] > hi) continue
+            val hit = cum.binarySearch(lo)
+            val start = (if (hit >= 0) hit-1 else -hit-2).coerceIn(0, geom.size-2)
+            for (i in start until geom.size - 1) {
+                if (cum[i] > hi) break
+                if (cum[i + 1] < lo) continue
                 val (proj, t) = GeoPoint.projectOnSegment(pos, geom[i], geom[i + 1])
                 val d = GeoPoint.distMeters(pos, proj)
                 if (d < bestDist) {
                     bestDist = d
-                    bestCum = cum[i] + GeoPoint.distMeters(geom[i], geom[i + 1]) * t
+                    bestCum = cum[i] + (cum[i+1] - cum[i]) * t
                     bestBearing = GeoPoint.bearing(geom[i], geom[i + 1]).toFloat()
                     bestProj = proj
                 }
