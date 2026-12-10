@@ -526,7 +526,6 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
 
     private fun invalidateWallpaperFrame() {
         wallpaperFrameRevision++
-        lastRedrawAt = 0L
         camMoving = true
     }
 
