@@ -71,7 +71,6 @@ fun AppNavigation(
     val currentRoute = navBackStackEntry?.destination?.route
 
     val showBottomNav = currentRoute in shellRoutes
-    val canSwipeBottomTabs = currentRoute in bottomRoutes
 
     val routeState by routeViewModel.state.collectAsState()
 
@@ -90,24 +89,16 @@ fun AppNavigation(
         if (d?.lat != null && d.lng != null) dashViewModel.prefetchTiles(d.lat, d.lng)
     }
 
-    // Auto-navigate to Route when a Maps share arrives
-    LaunchedEffect(routeState.pendingNavigate, currentRoute) {
-        if (routeState.pendingNavigate && currentRoute != null && currentRoute != Screen.Login.route) {
-            if (currentRoute != Screen.Route.route) {
-                navController.navigate(Screen.Route.route) { launchSingleTop = true }
-            }
-            routeViewModel.onNavigated()
-        }
-    }
-
+    // One root Home entry. Do not restore a saved tab back stack: it can restore
+    // a nested destination instead of the tab the rider explicitly selected.
     fun navigateHome() {
-        navController.navigate(Screen.Home.route) {
-            popUpTo(Screen.Home.route) {
-                inclusive = false
-                saveState = true
+        routeViewModel.onNavigated()
+        if (navController.currentDestination?.route == Screen.Home.route) return
+        if (!navController.popBackStack(Screen.Home.route, inclusive = false)) {
+            navController.navigate(Screen.Home.route) {
+                popUpTo(navController.graph.id) { inclusive = false }
+                launchSingleTop = true
             }
-            launchSingleTop = true
-            restoreState = true
         }
     }
 
@@ -116,10 +107,22 @@ fun AppNavigation(
             navigateHome()
             return
         }
-        navController.navigate(screen.route) {
-            popUpTo(Screen.Home.route) { saveState = true }
-            launchSingleTop = true
-            restoreState = true
+        routeViewModel.onNavigated()
+        if (navController.currentDestination?.route == screen.route) return
+        navigateHome()
+        navController.navigate(screen.route) { launchSingleTop = true }
+    }
+
+    // Consume the request before navigating. A later click on Home cannot reopen it.
+    LaunchedEffect(routeState.pendingNavigate) {
+        if (routeState.pendingNavigate) {
+            routeViewModel.onNavigated()
+            if (navController.currentDestination?.route != Screen.Route.route) {
+                navController.navigate(Screen.Route.route) {
+                    popUpTo(Screen.Home.route) { inclusive = false }
+                    launchSingleTop = true
+                }
+            }
         }
     }
 
@@ -136,32 +139,24 @@ fun AppNavigation(
             NavHost(
                 navController = navController,
                 startDestination = Screen.Home.route,
-                enterTransition = {
-                    val direction = transitionDirection(initialState.destination.route, targetState.destination.route)
-                    slideInHorizontally(tween(350)) { width -> width * direction } + fadeIn(tween(350))
-                },
-                exitTransition = {
-                    val direction = transitionDirection(initialState.destination.route, targetState.destination.route)
-                    slideOutHorizontally(tween(200)) { width -> -(width / 4) * direction } + fadeOut(tween(200))
-                },
-                popEnterTransition = {
-                    val direction = transitionDirection(targetState.destination.route, initialState.destination.route)
-                    slideInHorizontally(tween(350)) { width -> -(width / 4) * direction } + fadeIn(tween(350))
-                },
-                popExitTransition = {
-                    val direction = transitionDirection(targetState.destination.route, initialState.destination.route)
-                    slideOutHorizontally(tween(200)) { width -> width * direction } + fadeOut(tween(200))
-                },
+                // No sliding transition of the MapLibre AndroidView surface.
+                enterTransition = { androidx.compose.animation.EnterTransition.None },
+                exitTransition = { androidx.compose.animation.ExitTransition.None },
+                popEnterTransition = { androidx.compose.animation.EnterTransition.None },
+                popExitTransition = { androidx.compose.animation.ExitTransition.None },
             ) {
                 composable(Screen.Home.route) {
                     HomeScreen(
                         conn = conn,
                         onNavigate = { dest ->
                             when (dest) {
-                                "route" -> navController.navigate(Screen.Route.route)
-                                "dash" -> navController.navigate(Screen.Dash.route)
-                                "rides" -> navController.navigate(Screen.Rides.route)
-                                "settings" -> navController.navigate(Screen.Settings.route)
+                                "route" -> {
+                                    routeViewModel.onNavigated()
+                                    navController.navigate(Screen.Route.route) { launchSingleTop = true }
+                                }
+                                "dash" -> navigateTopLevel(Screen.Dash)
+                                "rides" -> navController.navigate(Screen.Rides.route) { launchSingleTop = true }
+                                "settings" -> navigateTopLevel(Screen.Settings)
                             }
                         },
                         routeViewModel = routeViewModel,
@@ -181,9 +176,7 @@ fun AppNavigation(
                             // Start navigation: open the dash view and begin the
                             // WiFi → auth → stream flow (no-op if already streaming).
                             // DashScreen gates connection on Android runtime permissions.
-                            navController.navigate(Screen.Dash.route) {
-                                popUpTo(Screen.Home.route)
-                            }
+                            navigateTopLevel(Screen.Dash)
                         },
                     )
                 }
@@ -203,7 +196,7 @@ fun AppNavigation(
                         authViewModel = authViewModel,
                         dashViewModel = dashViewModel,
                         onSignedOut = { navigateHome() },
-                        onBack = { navController.navigate(Screen.Home.route) { launchSingleTop = true } },
+                        onBack = { navigateHome() },
                     )
                 }
             }

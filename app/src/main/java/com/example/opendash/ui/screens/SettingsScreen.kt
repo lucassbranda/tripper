@@ -119,6 +119,14 @@ fun SettingsScreen(
             }
             Text("Aplica na próxima conexão. Se o mapa não voltar, desative e reconecte com a moto parada.", color = TextMid, fontSize = 12.sp)
             Text("Último modo informado: ${dash.nativeDisplayMode}", color = TextHi, fontSize = 13.sp)
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text("Painel nativo sem vídeo", color = TextHi, fontSize = 15.sp)
+                    Text("Teste: desliga a projeção do mapa, mantém GPS e envio de dados de rota. O painel decide quais instrumentos mostra.", color = TextMid, fontSize = 12.sp)
+                }
+                Switch(checked = dash.nativeOnly, onCheckedChange = { dashViewModel.setNativeOnly(it) })
+            }
+            Text("Desconecte e reconecte para aplicar. Desative para voltar ao mapa completo.", color = TextMid, fontSize = 12.sp)
         }
         SectionLabel("Mapa")
         SettingsGroup(padding = 14.dp) {

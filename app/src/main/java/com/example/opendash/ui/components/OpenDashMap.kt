@@ -71,23 +71,32 @@ fun OpenDashMap(
 
     // Bind the MapView to the composition lifecycle.
     val lifecycleOwner = LocalLifecycleOwner.current
-    DisposableEffect(lifecycleOwner) {
+    DisposableEffect(lifecycleOwner, mapView) {
+        var created = false
+        var started = false
+        var resumed = false
+        fun disposeMap() {
+            if (destroyed) return
+            destroyed = true
+            if (resumed) { mapView.onPause(); resumed = false }
+            if (started) { mapView.onStop(); started = false }
+            if (created) mapView.onDestroy()
+        }
         val obs = LifecycleEventObserver { _, e ->
-            when (e) {
-                Lifecycle.Event.ON_CREATE  -> mapView.onCreate(null)
-                Lifecycle.Event.ON_START   -> mapView.onStart()
-                Lifecycle.Event.ON_RESUME  -> mapView.onResume()
-                Lifecycle.Event.ON_PAUSE   -> mapView.onPause()
-                Lifecycle.Event.ON_STOP    -> mapView.onStop()
-                Lifecycle.Event.ON_DESTROY -> mapView.onDestroy()
+            if (!destroyed) when (e) {
+                Lifecycle.Event.ON_CREATE -> if (!created) { mapView.onCreate(null); created = true }
+                Lifecycle.Event.ON_START -> if (!started) { mapView.onStart(); started = true }
+                Lifecycle.Event.ON_RESUME -> if (!resumed) { mapView.onResume(); resumed = true }
+                Lifecycle.Event.ON_PAUSE -> if (resumed) { mapView.onPause(); resumed = false }
+                Lifecycle.Event.ON_STOP -> if (started) { mapView.onStop(); started = false }
+                Lifecycle.Event.ON_DESTROY -> disposeMap()
                 else -> {}
             }
         }
         lifecycleOwner.lifecycle.addObserver(obs)
         onDispose {
-            destroyed = true
             lifecycleOwner.lifecycle.removeObserver(obs)
-            mapView.onDestroy()
+            disposeMap()
         }
     }
 

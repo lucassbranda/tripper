@@ -42,6 +42,9 @@ class DashSession(private val scope: CoroutineScope) {
     var onError:  ((String) -> Unit)? = null
     // Opt-in compatibility experiment; initial authentication is unchanged.
     @Volatile var respectNativeMode = false
+    @Volatile var nativeOnly = false
+    @Volatile private var routeOpening = false
+    private var routeTransitionJob: Job? = null
     @Volatile var nativeDisplayMode = NativeDisplayMode.UNKNOWN
         private set
     @Volatile var projectionPaused = false
@@ -137,17 +140,18 @@ class DashSession(private val scope: CoroutineScope) {
         launchRouteCardKeepAlive()
         launchNavInfo()
         launchMediaInfo()
+        socket?.let { if (respectNativeMode && nativeDisplayMode != NativeDisplayMode.UNKNOWN) handleNativeDisplayMode(nativeDisplayMode, it) }
     }
 
     fun sendRtp(packet: ByteArray) {
-        if (!projectionPaused) socket?.sendRtp(packet)
+        if (!projectionPaused && !routeOpening) socket?.sendRtp(packet)
     }
 
     // Inbound mode signal comes from the physical dash, never a guessed RPM.
     // The experimental transition only uses existing, display-only commands.
     private fun handleNativeDisplayMode(mode: NativeDisplayMode, sock: DashSocket) {
         nativeDisplayMode = mode
-        if (!respectNativeMode || _state.value != DashState.STREAMING) return
+        if (!respectNativeMode || nativeOnly || _state.value != DashState.STREAMING) return
         synchronized(projectionLock) {
             if (sock !== socket || _state.value != DashState.STREAMING) return
             val pause = mode == NativeDisplayMode.ANALOG
@@ -160,7 +164,7 @@ class DashSession(private val scope: CoroutineScope) {
             } else {
                 sock.send(DashCommands.projectionFrame())
                 sock.send(DashCommands.projectionOn())
-                if (navChromeEnabled) sock.send(liveRouteCard(projectionOn = true))
+                if (navChromeEnabled && !routeOpening) sock.send(liveRouteCard(projectionOn = true))
                 projectionRevision++
                 projectionPaused = false
             }
@@ -168,31 +172,40 @@ class DashSession(private val scope: CoroutineScope) {
     }
 
     fun updateRouteCard(name: String) {
+        val previousChrome = navChromeEnabled
         destinationName = name.ifBlank { "OpenDash" }
-        navActive = false   // new destination — old figures are stale until the next updateNavInfo
+        navActive = false
         navChromeEnabled = destinationName != "OpenDash"
-        if (navChromeEnabled && (_state.value == DashState.READY || _state.value == DashState.STREAMING)) {
-            scope.launch(Dispatchers.IO) {
-                synchronized(projectionLock) {
-                    socket?.send(liveRouteCard(projectionOn = !projectionPaused))
+        val sock = socket ?: return
+        if (_state.value != DashState.READY && _state.value != DashState.STREAMING) return
+        routeTransitionJob?.cancel()
+        if (navChromeEnabled) {
+            // Free map -> guidance previously sent only a route card. Enter the
+            // known navigation sequence so the cluster can establish its native UI.
+            if (!previousChrome || routeOpening) {
+                routeOpening = true
+                routeTransitionJob = scope.launch(Dispatchers.IO) {
+                    try {
+                        enterNavMode(sock)
+                    } finally {
+                        if (sock === socket) routeOpening = false
+                    }
                 }
+            } else synchronized(projectionLock) {
+                sock.send(liveRouteCard(projectionOn = !projectionPaused))
             }
-        } else if (_state.value == DashState.READY || _state.value == DashState.STREAMING) {
-            scope.launch(Dispatchers.IO) {
+        } else {
+            routeOpening = false
+            routeTransitionJob = scope.launch(Dispatchers.IO) {
                 synchronized(projectionLock) {
-                    if (!projectionPaused) socket?.send(DashCommands.projectionStop())
-                }
-                delay(40)
-                synchronized(projectionLock) {
-                    if (!projectionPaused) socket?.send(DashCommands.projectionOff())
-                }
-                delay(40)
-                synchronized(projectionLock) {
-                    if (!projectionPaused) socket?.send(DashCommands.projectionFrame())
-                }
-                delay(40)
-                synchronized(projectionLock) {
-                    if (!projectionPaused) socket?.send(DashCommands.projectionOn())
+                    if (sock !== socket) return@launch
+                    sock.send(DashCommands.projectionStop())
+                    sock.send(DashCommands.projectionOff())
+                    if (!projectionPaused) {
+                        sock.send(DashCommands.projectionFrame())
+                        sock.send(DashCommands.projectionOn())
+                        projectionRevision++
+                    }
                 }
             }
         }
@@ -202,6 +215,8 @@ class DashSession(private val scope: CoroutineScope) {
         // Cancel the session coroutine FIRST so it can't race past auth and flip state to
         // READY after we tear down (which would re-trigger streaming on a dead socket).
         sessionJob?.cancel(); sessionJob = null
+        routeTransitionJob?.cancel(); routeTransitionJob = null
+        routeOpening = false
         rxJob?.cancel(); projHbJob?.cancel(); routeCardJob?.cancel(); heartbeatJob?.cancel()
         navInfoJob?.cancel(); mediaInfoJob?.cancel()
         navActive = false
@@ -230,7 +245,8 @@ class DashSession(private val scope: CoroutineScope) {
                 return
             }
 
-            projectionPaused = false
+            projectionPaused = nativeOnly
+            routeOpening = false
             nativeDisplayMode = NativeDisplayMode.UNKNOWN
             auth = DashAuth(ssid)
             authConfirmed = false
@@ -258,7 +274,8 @@ class DashSession(private val scope: CoroutineScope) {
             }
             DebugLog.i(TAG) { "Authenticated ✓" }
 
-            if (navChromeEnabled) enterNavMode(sock) else enterIdleProjectionMode(sock)
+            if (respectNativeMode && nativeDisplayMode == NativeDisplayMode.ANALOG) projectionPaused = true
+            if (navChromeEnabled) enterNavMode(sock) else if (!projectionPaused) enterIdleProjectionMode(sock)
             _state.value = DashState.READY
             DebugLog.i(TAG) { "READY ✓" }
 
@@ -281,10 +298,18 @@ class DashSession(private val scope: CoroutineScope) {
             sock.send(DashCommands.routeCard(destinationName, projectionOn = false))
             delay(if (it < 1) 100 else 500)
         }
-        sock.send(DashCommands.projectionFrame()); delay(60)
+        synchronized(projectionLock) {
+            if (!projectionPaused) sock.send(DashCommands.projectionFrame())
+        }
+        delay(60)
         sock.send(DashCommands.navPlaceholder()); delay(10)
         sock.send(DashCommands.navStart()); delay(40)                 // z2, ONCE
-        sock.send(DashCommands.routeCard(destinationName, projectionOn = true))
+        synchronized(projectionLock) {
+            // Same navigation data in either mode, but never re-enable video
+            // when the rider selected native instruments.
+            sock.send(DashCommands.routeCard(destinationName, projectionOn = !projectionPaused))
+            if (!projectionPaused) projectionRevision++
+        }
         DebugLog.i(TAG) { "Nav mode kick sent" }
     }
 
@@ -407,7 +432,7 @@ class DashSession(private val scope: CoroutineScope) {
         projHbJob = scope.launch(Dispatchers.IO) {
             while (isActive && _state.value == DashState.STREAMING) {
                 synchronized(projectionLock) {
-                    if (!projectionPaused) socket?.send(DashCommands.projectionFrame())
+                    if (!projectionPaused && !routeOpening) socket?.send(DashCommands.projectionFrame())
                 }
                 delay(PROJ_HB_MS)
             }
@@ -419,7 +444,7 @@ class DashSession(private val scope: CoroutineScope) {
         routeCardJob = scope.launch(Dispatchers.IO) {
             while (isActive && _state.value == DashState.STREAMING) {
                 synchronized(projectionLock) {
-                    if (navChromeEnabled) socket?.send(liveRouteCard(projectionOn = !projectionPaused))
+                    if (navChromeEnabled && !routeOpening) socket?.send(liveRouteCard(projectionOn = !projectionPaused))
                 }
                 delay(ROUTE_CARD_MS)
             }
@@ -431,7 +456,7 @@ class DashSession(private val scope: CoroutineScope) {
         navInfoJob = scope.launch(Dispatchers.IO) {
             while (isActive && _state.value == DashState.STREAMING) {
                 synchronized(projectionLock) {
-                    if (navChromeEnabled && navActive) {
+                    if (navChromeEnabled && navActive && !routeOpening) {
                         socket?.send(
                             DashCommands.activeNavPacket(
                                 maneuver = navManeuver,
@@ -472,6 +497,7 @@ class DashSession(private val scope: CoroutineScope) {
 
     private fun fail(msg: String) {
         DebugLog.e(TAG, { "ERROR — $msg" })
+        routeTransitionJob?.cancel(); routeOpening = false
         rxJob?.cancel(); heartbeatJob?.cancel(); mediaInfoJob?.cancel()
         socket?.close(); socket = null
         _state.value = DashState.ERROR

@@ -54,6 +54,7 @@ data class DashUiState(
     val targetFps: Int = 0,
     val fpsNotice: String? = null,
     val nativeModeEnabled: Boolean = false,
+    val nativeOnly: Boolean = false,
     val nativeDisplayMode: String = "Desconhecido",
     val projectionPaused: Boolean = false,
     val recalculating: Boolean = false,
@@ -95,7 +96,8 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
     private val fpsPreferences = app.getSharedPreferences("navigation_performance", android.content.Context.MODE_PRIVATE)
     @Volatile private var selectedMode = FrameRateMode.fromFps(fpsPreferences.getInt("max_fps", 4))
     private val _ui = MutableStateFlow(DashUiState(requestedFps = selectedMode.maxFps,
-        nativeModeEnabled = fpsPreferences.getBoolean("native_mode", false)))
+        nativeModeEnabled = fpsPreferences.getBoolean("native_mode", false),
+        nativeOnly = fpsPreferences.getBoolean("native_only", false)))
     val ui = _ui.asStateFlow()
 
     private val session     = DashSession(viewModelScope)
@@ -301,6 +303,7 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
         if (_ui.value.stage == ConnStage.STREAMING || _ui.value.stage == ConnStage.AUTH || _ui.value.stage == ConnStage.WIFI) return
         userWantsConnection = true
         session.respectNativeMode = _ui.value.nativeModeEnabled
+        session.nativeOnly = _ui.value.nativeOnly
         _ui.value = _ui.value.copy(errorMessage = null)
         DashKeepAliveService.start(getApplication())
         location.start()
@@ -673,6 +676,11 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
 
     // ── Video + nav loop ────────────────────────────────────────────────────
 
+    fun setNativeOnly(enabled: Boolean) {
+        fpsPreferences.edit().putBoolean("native_only", enabled).apply()
+        _ui.update { it.copy(nativeOnly = enabled) }
+    }
+
     fun setNativeModeEnabled(enabled: Boolean) {
         fpsPreferences.edit().putBoolean("native_mode", enabled).apply()
         _ui.update { it.copy(nativeModeEnabled = enabled) }
@@ -701,30 +709,30 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
         encoder?.release()
         var activeMode = selectedMode
         fun prepareMode(mode: FrameRateMode): DashEncoder = DashEncoder(onEncoded, mode).also { it.prepare() }
-        encoder = try {
+        encoder = if (session.nativeOnly) null else try {
             prepareMode(activeMode)
         } catch (e: Exception) {
             DebugLog.e("DashViewModel", { "Requested frame rate unavailable" }, e)
             activeMode = FrameRateMode.COMPATIBILITY
             runCatching { prepareMode(activeMode) }.getOrNull()
         }
-        if (encoder == null) {
+        if (encoder == null && !session.nativeOnly) {
             disconnect()
             _ui.update { it.copy(errorMessage = "Não foi possível iniciar o codificador de vídeo.") }
             return
         }
-        _ui.update { it.copy(activeFps = activeMode.maxFps, targetFps = 2,
+        _ui.update { it.copy(activeFps = if (session.nativeOnly) 0 else activeMode.maxFps, targetFps = if (session.nativeOnly) 0 else 2,
             effectiveFps = 0f, decodedFps = 0f,
             fpsNotice = if (activeMode != selectedMode) "Modo não suportado pelo codificador; usando 4 FPS." else null) }
 
-        frameBitmap = Bitmap.createBitmap(DashEncoder.WIDTH, DashEncoder.HEIGHT, Bitmap.Config.ARGB_8888)
+        frameBitmap = if (session.nativeOnly) null else Bitmap.createBitmap(DashEncoder.WIDTH, DashEncoder.HEIGHT, Bitmap.Config.ARGB_8888)
         lastSignature = ""
         // Fresh camera so it snaps to the first fix instead of gliding from a stale spot.
         camInit = false; lastTickNs = 0L; lastFixTime = 0L
 
         session.startStreaming()
         // Map-only edition: do not subscribe to media or call notifications.
-        if (route != null) location.location.value?.let { tiles.prefetch(it.latitude, it.longitude) }
+        if (!session.nativeOnly && route != null) location.location.value?.let { tiles.prefetch(it.latitude, it.longitude) }
 
         streamJob = viewModelScope.launch(Dispatchers.Default) {
             var lastPrefetch = 0L
@@ -739,7 +747,7 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
             while (isActive && session.state.value == DashState.STREAMING) {
                 val frameStart = android.os.SystemClock.elapsedRealtime()
                 try {
-                    val paused = session.projectionPaused
+                    val paused = session.projectionPaused || session.nativeOnly
                     val revision = session.projectionRevision
                     if (revision != lastProjectionRevision) {
                         lastProjectionRevision = revision
@@ -778,7 +786,7 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
                 } catch (e: Exception) {
                     failures++
                     DebugLog.e("DashViewModel", { "Frame loop error #$failures" }, e)
-                    if (failures >= 3) {
+                    if (failures >= 3 && !session.nativeOnly) {
                         // MediaCodec is in an error state — rebuild the encoder so the
                         // stream recovers. The fresh encoder re-emits SPS/PPS, which the
                         // NAL processor bundles into the next IDR for the dash decoder.
