@@ -52,6 +52,7 @@ fun DashScreen(vm: DashViewModel = viewModel()) {
     val requestedPermissions = remember {
         buildList {
             addAll(essentialPermissions)
+            add(Manifest.permission.ACCESS_COARSE_LOCATION)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU)
                 add(Manifest.permission.POST_NOTIFICATIONS)
         }.toTypedArray()

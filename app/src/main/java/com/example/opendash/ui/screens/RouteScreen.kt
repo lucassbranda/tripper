@@ -57,6 +57,7 @@ fun RouteScreen(
     }
     var destinationQuery by remember { mutableStateOf(dest?.name.orEmpty()) }
     var editingDestination by remember { mutableStateOf(false) }
+    var worldwideSearch by remember { mutableStateOf(false) }
     val focus = androidx.compose.ui.platform.LocalFocusManager.current
     var sent by remember { mutableStateOf(false) }
     var showSave by remember { mutableStateOf(false) }
@@ -73,14 +74,14 @@ fun RouteScreen(
         Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)) {
             OutlinedTextField(value = destinationQuery, onValueChange = { destinationQuery = it; editingDestination = true }, label = { Text("Buscar endereço ou destino") }, singleLine = true, modifier = Modifier.fillMaxWidth())
             Column(Modifier.heightIn(max = 340.dp).verticalScroll(rememberScrollState())) {
-            DestinationAutocomplete(destinationQuery, editingDestination) { result ->
+            DestinationAutocomplete(destinationQuery, editingDestination, worldwideSearch, { worldwideSearch = it }) { result ->
                 editingDestination = false
                 destinationQuery = result.name
                 focus.clearFocus()
                 routeViewModel.chooseSearchResult(result)
             }
             }
-            OpenDashBtn("Buscar destino", onClick = { editingDestination = false; focus.clearFocus(); routeViewModel.searchDestination(destinationQuery) }, icon = OpenDashIcons.Search, enabled = destinationQuery.isNotBlank() && !routeState.isResolving, modifier = Modifier.fillMaxWidth().padding(top = 6.dp))
+            OpenDashBtn("Buscar destino", onClick = { editingDestination = false; focus.clearFocus(); routeViewModel.searchDestination(destinationQuery, worldwideSearch) }, icon = OpenDashIcons.Search, enabled = destinationQuery.isNotBlank() && !routeState.isResolving, modifier = Modifier.fillMaxWidth().padding(top = 6.dp))
         }
         if (editingDestination && destinationQuery.trim().length >= 4) {
             Text("Escolha uma sugestão ou toque em Buscar destino.", color = TextMid, fontSize = 12.sp, modifier = Modifier.padding(horizontal = 16.dp))

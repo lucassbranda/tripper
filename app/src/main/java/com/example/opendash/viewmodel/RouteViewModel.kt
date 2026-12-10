@@ -89,19 +89,22 @@ class RouteViewModel(app: Application) : AndroidViewModel(app) {
         computeRoute(loc.lat, loc.lng)
     }
 
-    fun searchDestination(query: String) {
+    fun searchDestination(query: String, worldwide: Boolean = false) {
         val name = query.trim()
         if (name.isBlank()) return
         val request = ++searchRequest
         routeRequest++; routeJob?.cancel()
         _state.value = RouteState(destination = SharedLocation(name = name), isResolving = true)
         viewModelScope.launch {
-            val suggestions = com.example.opendash.dash.nav.DestinationSearch.search(name)
+            val context = getApplication<Application>()
+            val origin = if (worldwide) null else com.example.opendash.dash.nav.SearchLocation.resolve(context)
+            val country = com.example.opendash.dash.nav.SearchLocation.country(context)
+            val suggestions = com.example.opendash.dash.nav.DestinationSearch.search(name, origin, country, worldwide)
             val results = suggestions.ifEmpty { withContext(Dispatchers.IO) {
                 try {
                     if (!Geocoder.isPresent()) emptyList() else
                         Geocoder(getApplication(), Locale.getDefault()).getFromLocationName(name, 5)
-                            .orEmpty().filter { it.hasLatitude() && it.hasLongitude() }
+                            .orEmpty().filter { it.hasLatitude() && it.hasLongitude() && (worldwide || it.countryCode.equals(country, ignoreCase = true)) }
                             .map { a ->
                                 SharedLocation(
                                     name = a.getAddressLine(0)?.takeIf { it.isNotBlank() } ?: name,
@@ -110,11 +113,12 @@ class RouteViewModel(app: Application) : AndroidViewModel(app) {
                             }.distinctBy { it.lat to it.lng }
                 } catch (_: Exception) { emptyList<SharedLocation>() }
             } }
+            val ranked = com.example.opendash.dash.nav.SearchRanking.prioritize(results, origin, worldwide)
             if (request != searchRequest || _state.value.destination?.name != name || !_state.value.isResolving) return@launch
             _state.value = RouteState(
                 destination = SharedLocation(name = name),
-                searchResults = results,
-                searchError = if (results.isEmpty()) "Nenhum destino encontrado. Confira a internet e tente um endereço completo." else null,
+                searchResults = ranked,
+                searchError = if (ranked.isEmpty()) "Nenhum destino encontrado. Confira a internet e tente um endereço completo." else null,
             )
         }
     }

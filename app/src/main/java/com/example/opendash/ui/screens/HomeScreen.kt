@@ -28,6 +28,7 @@ fun HomeScreen(
     val saved by routeViewModel.saved.collectAsState()
     var query by rememberSaveable { mutableStateOf("") }
     var editingDestination by remember { mutableStateOf(false) }
+    var worldwideSearch by remember { mutableStateOf(false) }
     val focus = LocalFocusManager.current
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(18.dp)) {
         ScreenHeader(title = "Himalayan Connect", eyebrow = "450 • v${BuildConfig.VERSION_NAME}")
@@ -38,7 +39,7 @@ fun HomeScreen(
             label = { Text("Digite um endereço ou local") },
             singleLine = true, modifier = Modifier.fillMaxWidth(),
         )
-        DestinationAutocomplete(query, editingDestination) { result ->
+        DestinationAutocomplete(query, editingDestination, worldwideSearch, { worldwideSearch = it }) { result ->
             editingDestination = false
             query = result.name
             focus.clearFocus()
@@ -49,7 +50,7 @@ fun HomeScreen(
         OpenDashBtn("Buscar destino", onClick = {
             editingDestination = false
             focus.clearFocus()
-            routeViewModel.searchDestination(query)
+            routeViewModel.searchDestination(query, worldwideSearch)
             onNavigate("route")
         }, icon = OpenDashIcons.Search, enabled = query.isNotBlank(), modifier = Modifier.fillMaxWidth())
         Spacer(Modifier.height(18.dp))
