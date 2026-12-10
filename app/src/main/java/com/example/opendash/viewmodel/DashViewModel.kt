@@ -1008,22 +1008,35 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
         isFakeBoldText = true
     }
     private val dashboardArc = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
-        color = 0xFF9BA9B5.toInt()
+        color = 0xC97C8790.toInt()
         style = android.graphics.Paint.Style.STROKE
-        strokeWidth = 3f
+        strokeWidth = 7f
+        strokeCap = android.graphics.Paint.Cap.BUTT
     }
+    // Upper half of the physical circular display, based on the existing wallpaper
+    // visibility guide (left/right 2% inset, circle height 1.78 * frame height).
+    // Extra inset prevents segments from being clipped by the physical bezel.
+    private val rpmArcBounds = android.graphics.RectF()
     private fun drawDashboard(canvas: Canvas, width: Int, loc: android.location.Location?) {
         val x = width / 2f
-        // The neutral RPM outline deliberately has no needle or scale until ECU fields are validated.
-        // Keep all text well inside the round safe area, clear of the native speed display and ETA.
-        val y = if (gpsStatus == GpsStatus.GOOD) 47f else 78f
-        canvas.drawCircle(x, y, 24f, dashboardBg)
-        canvas.drawArc(x-21f, y-21f, x+21f, y+21f, 145f, 250f, false, dashboardArc)
+        val h = canvas.height.toFloat()
+        val inset = 12f
+        rpmArcBounds.set(width * 0.02f + inset, inset,
+            width * 0.98f - inset, h * 1.78f - inset)
+        // Segmented tachometer along the rim, not a separate gauge in the map.
+        // No segment is lit until a verified live RPM field is available.
+        val count = 9
+        val start = 183f
+        val step = 174f / count
+        for (i in 0 until count) {
+            canvas.drawArc(rpmArcBounds, start + i * step + 1.5f,
+                step - 3f, false, dashboardArc)
+        }
+        val y = if (gpsStatus == GpsStatus.GOOD) 48f else 78f
         dashboardText.color = android.graphics.Color.WHITE
         dashboardText.textSize = 11f
-        canvas.drawText("RPM", x, y-2f, dashboardText)
-        dashboardText.textSize = 14f
-        canvas.drawText("--", x, y+13f, dashboardText)
+        canvas.drawRoundRect(x-28f, y-10f, x+28f, y+7f, 7f, 7f, dashboardBg)
+        canvas.drawText("RPM --", x, y+2f, dashboardText)
         if (infoPage == 0) return
         val speed = if (gpsStatus == GpsStatus.GOOD && loc != null && loc.hasSpeed())
             "%.0f km/h GPS".format(loc.speed * 3.6f) else "-- km/h GPS"
