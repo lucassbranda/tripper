@@ -51,6 +51,10 @@ class TileProvider(context: Context, private val scope: CoroutineScope) {
     private val diskDir = File(context.cacheDir, "tiles_gmaps").apply { mkdirs() }
     private val memory = LruCache<String, Bitmap>(120)
     private val inflight = ConcurrentHashMap.newKeySet<String>()
+    private val tileVersion = java.util.concurrent.atomic.AtomicLong()
+    val revision: Long get() = tileVersion.get()
+    private val permits = kotlinx.coroutines.sync.Semaphore(3)
+    private val retryAfter = ConcurrentHashMap<String, Long>()
     @Volatile private var lastFetchAt = 0L
 
     /** Non-blocking: returns the cached tile, else kicks off async load. */
@@ -62,12 +66,22 @@ class TileProvider(context: Context, private val scope: CoroutineScope) {
 
         memory.get(key)?.let { return it }
 
+        if ((retryAfter[key] ?: 0L) > android.os.SystemClock.elapsedRealtime()) return null
+        if (inflight.size >= 32) return null
         if (inflight.add(key)) {
             scope.launch(Dispatchers.IO) {
                 try {
                     // Standard map tiles (Google-Maps-like look). No per-tile filter — also the cheapest path.
-                    val raw = loadDisk(key) ?: fetch(z, xw, y, key)
-                    if (raw != null) memory.put(key, raw)
+                    permits.acquire()
+                    try {
+                        val raw = loadDisk(key) ?: fetch(z, xw, y, key)
+                        if (raw != null) {
+                            memory.put(key, raw); retryAfter.remove(key); tileVersion.incrementAndGet()
+                        } else {
+                            if (retryAfter.size >= 256) retryAfter.clear()
+                            retryAfter[key] = android.os.SystemClock.elapsedRealtime() + 4_000L
+                        }
+                    } finally { permits.release() }
                 } finally {
                     inflight.remove(key)
                 }
@@ -76,70 +90,23 @@ class TileProvider(context: Context, private val scope: CoroutineScope) {
         return null
     }
 
-    /** Prefetch tiles around a point (and optionally a straight corridor) into disk. */
+    /** Cached parent tile for immediate lower-detail zoom fallback. Never queues downloads. */
+    fun cached(z: Int, x: Int, y: Int): Bitmap? {
+        val max = 1 shl z
+        if (y !in 0 until max) return null
+        val xw = ((x % max) + max) % max
+        return memory.get("$z/$xw/$y")
+    }
+
+    // Foreground viewport requests always win. Route-wide bulk downloads were
+    // contending with live tiles and route requests. Keep only a local warmup.
     fun prefetch(lat: Double, lng: Double, fromLat: Double? = null, fromLng: Double? = null) {
-        scope.launch(Dispatchers.IO) {
-            var count = 0
-            // 11..20 so the rider's vicinity has tiles at every zoom level offline
-            // (default nav zoom is now 19, max 20).
-            for (z in 11..20) {
-                val radius = if (z in 15..16) 2 else 1
-                count += prefetchAround(lat, lng, z, radius)
-                if (fromLat != null && fromLng != null) {
-                    count += prefetchAround(fromLat, fromLng, z, radius)
-                    if (z in 12..13) for (i in 1..8) {
-                        val f = i / 9.0
-                        count += prefetchAround(fromLat + (lat - fromLat) * f, fromLng + (lng - fromLng) * f, z, 1)
-                    }
-                }
-                if (count > MAX_PREFETCH_TILES) break
-            }
-            DebugLog.i(TAG) { "Prefetch (point) done — ~$count tiles ensured" }
-        }
+        val originLat = fromLat ?: lat
+        val originLng = fromLng ?: lng
+        val z = 19
+        get(z, Mercator.lngToTileX(originLng, z).toInt(), Mercator.latToTileY(originLat, z).toInt())
     }
-
-    /** Prefetch tiles along the actual route polyline so offline riding has coverage. */
-    fun prefetchRoute(route: List<GeoPoint>) {
-        if (route.size < 2) return
-        scope.launch(Dispatchers.IO) {
-            var count = 0
-            // Sample the polyline so we don't fetch a tile for every vertex.
-            for (z in 12..16) {
-                val seen = HashSet<String>()
-                val step = if (z >= 15) 1 else 3
-                var i = 0
-                while (i < route.size) {
-                    val p = route[i]
-                    val cx = Mercator.lngToTileX(p.lng, z).toInt()
-                    val cy = Mercator.latToTileY(p.lat, z).toInt()
-                    val r = if (z >= 15) 1 else 0
-                    for (dx in -r..r) for (dy in -r..r) {
-                        val key = "$z/${cx + dx}/${cy + dy}"
-                        if (seen.add(key) && !diskFile(key).exists()) {
-                            fetchKey(z, cx + dx, cy + dy, key); count++
-                        }
-                    }
-                    i += step
-                    if (count > MAX_PREFETCH_TILES) break
-                }
-                if (count > MAX_PREFETCH_TILES) break
-            }
-            DebugLog.i(TAG) { "Prefetch (route) done — ~$count tiles ensured" }
-        }
-    }
-
-    private fun prefetchAround(lat: Double, lng: Double, z: Int, radius: Int): Int {
-        val cx = Mercator.lngToTileX(lng, z).toInt()
-        val cy = Mercator.latToTileY(lat, z).toInt()
-        var n = 0
-        for (dx in -radius..radius) for (dy in -radius..radius) {
-            val x = cx + dx; val y = cy + dy
-            if (y < 0 || y >= (1 shl z)) continue
-            val key = "$z/$x/$y"
-            if (!diskFile(key).exists()) { fetchKey(z, x, y, key); n++ }
-        }
-        return n
-    }
+    fun prefetchRoute(route: List<GeoPoint>) { /* live viewport loads on demand */ }
 
     // ── Internals ─────────────────────────────────────────────────────────
 
@@ -167,8 +134,8 @@ class TileProvider(context: Context, private val scope: CoroutineScope) {
             val url = URL(URL_TEMPLATE.format(z, x, ((y % max) + max) % max))
             val conn = (net?.openConnection(url) ?: url.openConnection()) as HttpURLConnection
             conn.setRequestProperty("User-Agent", USER_AGENT)
-            conn.connectTimeout = 8_000
-            conn.readTimeout = 8_000
+            conn.connectTimeout = 4_000
+            conn.readTimeout = 5_000
             val bytes = conn.inputStream.use { it.readBytes() }
             conn.disconnect()
             diskFile(key).writeBytes(bytes)

@@ -81,6 +81,11 @@ class MapRenderer(private val tiles: TileProvider) {
 
     // Reused across frames
     private val routePath = Path()
+    private val parentSrc = Rect()
+    private var cachedRoute: List<GeoPoint>? = null
+    private var cachedZoom = -1
+    private var routeAnchorX = 0.0
+    private var routeAnchorY = 0.0
     private val riderPath = Path()
     private val tmpRect = RectF()
     private val pillRect = RectF()
@@ -139,20 +144,45 @@ class MapRenderer(private val tiles: TileProvider) {
         val txMax = Math.floorDiv((left + w + pad).toInt(), ts)
         val tyMax = Math.floorDiv((top + h + pad).toInt(), ts)
         for (tx in txMin..txMax) for (ty in tyMin..tyMax) {
-            val bmp = tiles.get(f.zoom, tx, ty) ?: continue
+            val bmp = tiles.get(f.zoom, tx, ty)
             val dstL = (tx * ts - left).toFloat()
             val dstT = (ty * ts - top).toFloat()
             tmpRect.set(dstL, dstT, dstL + ts, dstT + ts)
-            canvas.drawBitmap(bmp, null, tmpRect, tilePaint)
+            if (bmp != null) {
+                canvas.drawBitmap(bmp, null, tmpRect, tilePaint)
+            } else {
+                // A cached parent remains visible until the new zoom tiles arrive.
+                for (delta in 1..minOf(3, f.zoom)) {
+                    val scale = 1 shl delta
+                    val parent = tiles.cached(f.zoom-delta, Math.floorDiv(tx, scale), Math.floorDiv(ty, scale)) ?: continue
+                    val px = Math.floorMod(tx, scale)
+                    val py = Math.floorMod(ty, scale)
+                    parentSrc.set(px * parent.width / scale, py * parent.height / scale,
+                        (px+1) * parent.width / scale, (py+1) * parent.height / scale)
+                    canvas.drawBitmap(parent, parentSrc, tmpRect, tilePaint)
+                    break
+                }
+            }
         }
 
         // ── Road route polyline ──
         if (f.route.size >= 2) {
-            routePath.reset()
-            routePath.moveTo(sx(f.route[0].lng), sy(f.route[0].lat))
-            for (i in 1 until f.route.size) routePath.lineTo(sx(f.route[i].lng), sy(f.route[i].lat))
+            if (cachedRoute !== f.route || cachedZoom != f.zoom) {
+                cachedRoute = f.route; cachedZoom = f.zoom
+                routeAnchorX = Mercator.lngToTileX(f.route[0].lng, f.zoom) * ts
+                routeAnchorY = Mercator.latToTileY(f.route[0].lat, f.zoom) * ts
+                routePath.reset(); routePath.moveTo(0f, 0f)
+                for (i in 1 until f.route.size) {
+                    val p = f.route[i]
+                    routePath.lineTo((Mercator.lngToTileX(p.lng, f.zoom) * ts - routeAnchorX).toFloat(),
+                        (Mercator.latToTileY(p.lat, f.zoom) * ts - routeAnchorY).toFloat())
+                }
+            }
+            canvas.save()
+            canvas.translate((routeAnchorX - left).toFloat(), (routeAnchorY - top).toFloat())
             canvas.drawPath(routePath, routeCasing)
             canvas.drawPath(routePath, routePaint)
+            canvas.restore()
         }
 
         // ── Destination pin ──

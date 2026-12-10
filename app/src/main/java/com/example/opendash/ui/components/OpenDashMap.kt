@@ -57,6 +57,7 @@ fun OpenDashMap(
     fitRoute: Boolean = false,
     navMode: Boolean = false,
     riderBearing: Float = 0f,
+    requestedZoom: Int? = null,
 ) {
     val context = LocalContext.current
     remember { MapLibre.getInstance(context) }
@@ -115,7 +116,7 @@ fun OpenDashMap(
     }
 
     // Redraw route + markers whenever the data or mode changes.
-    LaunchedEffect(styleReady, routePoints.size, dest, riderLat, riderLng, riderBearing, navMode) {
+    LaunchedEffect(styleReady, routePoints, dest, riderLat, riderLng, riderBearing, navMode) {
         if (destroyed) return@LaunchedEffect
         val lm = lineMgr ?: return@LaunchedEffect
         val sm = symbolMgr ?: return@LaunchedEffect
@@ -136,7 +137,7 @@ fun OpenDashMap(
     }
 
     // Camera control.
-    LaunchedEffect(styleReady, riderLat, riderLng, riderBearing, navMode, fitRoute, routePoints.size) {
+    LaunchedEffect(styleReady, riderLat, riderLng, riderBearing, navMode, fitRoute, routePoints, requestedZoom) {
         if (destroyed) return@LaunchedEffect
         val m = map ?: return@LaunchedEffect
         if (!styleReady) return@LaunchedEffect
@@ -149,13 +150,13 @@ fun OpenDashMap(
             riderLat != null && riderLng != null -> {
                 val target = LatLng(riderLat, riderLng)
                 val pos = if (navMode)
-                    CameraPosition.Builder().target(target).zoom(NAV_ZOOM).tilt(NAV_TILT).bearing(riderBearing.toDouble()).build()
+                    CameraPosition.Builder().target(target).zoom(requestedZoom?.toDouble() ?: NAV_ZOOM).tilt(NAV_TILT).bearing(riderBearing.toDouble()).build()
                 else
-                    CameraPosition.Builder().target(target).zoom(FOLLOW_ZOOM).tilt(0.0).bearing(0.0).build()
-                runCatching { m.animateCamera(CameraUpdateFactory.newCameraPosition(pos), 600) }
+                    CameraPosition.Builder().target(target).zoom(requestedZoom?.toDouble() ?: FOLLOW_ZOOM).tilt(0.0).bearing(0.0).build()
+                runCatching { m.animateCamera(CameraUpdateFactory.newCameraPosition(pos), 200) }
             }
             dest != null -> runCatching {
-                m.animateCamera(CameraUpdateFactory.newLatLngZoom(LatLng(dest.first, dest.second), 13.0))
+                m.animateCamera(CameraUpdateFactory.newLatLngZoom(LatLng(dest.first, dest.second), requestedZoom?.toDouble() ?: 13.0))
             }
         }
     }

@@ -124,6 +124,19 @@ fun SettingsScreen(
                 })
             }, Modifier.fillMaxWidth())
         }
+        SectionLabel("Diagnóstico do conta-giros")
+        SettingsGroup(padding = 14.dp) {
+            Text("RPM ainda não identificado. Com a moto parada, capture até 30 segundos de dados brutos do painel. Nada é enviado automaticamente.", color = TextMid, fontSize = 13.sp)
+            Spacer(Modifier.height(8.dp))
+            Text("Amostras: ${dash.telemetrySamples}", color = TextHi)
+            OpenDashBtn("Iniciar captura RPM", onClick = { dashViewModel.startTelemetryCapture() },
+                enabled = conn == ConnectionState.Connected && !dash.telemetryCapture, modifier = Modifier.fillMaxWidth())
+            OpenDashBtn("Copiar diagnóstico", onClick = {
+                val result = dashViewModel.stopTelemetryCapture()
+                val clipboard = ctx.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+                clipboard.setPrimaryClip(android.content.ClipData.newPlainText("Telemetria", result))
+            }, enabled = dash.telemetryCapture || dash.telemetrySamples > 0, variant = BtnVariant.Secondary, modifier = Modifier.fillMaxWidth())
+        }
         SectionLabel("Sobre")
         Text("Himalayan Connect ${BuildConfig.VERSION_NAME} — derivado do OpenDash (Apache 2.0). Protocolo Tripper não oficial. Configure com a moto parada. Dados de navegação são locais; endereços e rotas usam serviços externos.", color = TextMid, fontSize = 13.sp)
         Text("Código: github.com/lucassbranda/tripper", color = TextMid, fontSize = 12.sp)

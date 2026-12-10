@@ -255,6 +255,10 @@ fun DashScreen(vm: DashViewModel = viewModel()) {
             }
         }
 
+        if (streaming) Text("FPS codificado: %.1f / 4 | Zoom: %d".format(ui.effectiveFps, ui.mapZoom), color = TextMid, fontSize = 12.sp)
+        if (ui.recalculating) Text("Recalculando rota…", color = Gold, fontSize = 13.sp)
+        ui.lastButton?.let { Text("Joystick: $it", color = TextMid, fontSize = 11.sp) }
+
         // Circular viewport with streaming aura
         Box(
             contentAlignment = Alignment.Center,
@@ -281,6 +285,7 @@ fun DashScreen(vm: DashViewModel = viewModel()) {
                     riderLng = ui.riderLng,
                     dest = ui.destLatLng,
                     routePoints = ui.routePoints,
+                    requestedZoom = ui.mapZoom,
                     hasLocationPermission = hasEssentialPermissions(),
                     modifier = Modifier.fillMaxSize(),
                 )

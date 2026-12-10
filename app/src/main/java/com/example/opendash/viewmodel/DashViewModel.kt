@@ -45,6 +45,10 @@ enum class GpsStatus { GOOD, WEAK, LOST }
 data class DashUiState(
     val stage: ConnStage = ConnStage.OFFLINE,
     val frameCount: Int = 0,
+    val effectiveFps: Float = 0f,
+    val recalculating: Boolean = false,
+    val telemetryCapture: Boolean = false,
+    val telemetrySamples: Int = 0,
     val lastButton: String? = null,
     val ssid: String = "",            // empty until a dash is discovered/paired (see DashConfig)
     val wifiPassword: String = "12345678",  // RE Tripper factory passphrase; rider-overridable
@@ -161,6 +165,11 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
     private var frameBitmap: Bitmap? = null
     private var lastSignature = ""
     private var lastRedrawAt = 0L
+    @Volatile private var interactionUntil = 0L
+    private var rerouteJob: Job? = null
+    @Volatile private var navigationGeneration = 0L
+    private val encodedFrames = java.util.concurrent.atomic.AtomicInteger(0)
+    private val telemetry = com.example.opendash.dash.TelemetryCapture()
     @Volatile private var infoPage = 0
     @Volatile private var sessionDistanceM = 0.0
     @Volatile private var sessionStartedAt = 0L
@@ -168,8 +177,8 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
 
     companion object {
         private const val MANUAL_IDLE_MS = 8_000L
-        private const val FORCE_REDRAW_MS = 2_000L
-        private const val SMOOTH_TAU = 0.28      // camera smoothing time constant (s)
+        private const val FORCE_REDRAW_MS = 1_000L
+        private const val SMOOTH_TAU = 0.14      // camera smoothing time constant (s)
         private const val FPS_MOVING = 4
         private const val FPS_IDLE = 2
         private const val BTN_CALL_ANSWER = 0x06
@@ -245,7 +254,9 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
         }
 
         session.onError = { msg -> _ui.value = _ui.value.copy(errorMessage = msg); refreshStage() }
+        session.onTelemetrySample = { type, sub, data -> telemetry.record(type, sub, data) }
         session.onButton = { btn ->
+            interactionUntil = android.os.SystemClock.elapsedRealtime() + 2_000L
             val code = btn.toInt() and 0xFF
             val call = CallInfoProvider.incomingCall.value
             val label = when {
@@ -291,7 +302,7 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
                 }
                 else -> "code 0x${code.toString(16).uppercase()}"
             }
-            _ui.value = _ui.value.copy(lastButton = label)
+            _ui.update { it.copy(lastButton = "$label (0x${code.toString(16).uppercase()})") }
         }
     }
 
@@ -372,7 +383,7 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
                     sessionDistanceM = recorder.currentDistanceMeters
                     val lat = destLat; val lng = destLng
                     if (lat != null && lng != null && route == null && initialRouteJob?.isActive != true &&
-                        (lastInitialRouteAttempt == 0L || android.os.SystemClock.elapsedRealtime() - lastInitialRouteAttempt > 20_000L)) {
+                        (lastInitialRouteAttempt == 0L || android.os.SystemClock.elapsedRealtime() - lastInitialRouteAttempt > 7_000L)) {
                         fetchRoute(lat, lng)
                     }
                 }
@@ -574,6 +585,10 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun setDestination(name: String, lat: Double?, lng: Double?) {
+        navigationGeneration++
+        rerouteJob?.cancel(); rerouting = false; offRouteSince = 0L; lastRerouteAt = 0L
+        lastInitialRouteAttempt = 0L
+        _ui.update { it.copy(recalculating = false) }
         _ui.value = _ui.value.copy(
             destinationName = name, hasRoute = false,
             destLatLng = if (lat != null && lng != null) lat to lng else null,
@@ -595,7 +610,10 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
 
     /** Drop the destination/route → free roam. The map keeps streaming and follows the rider. */
     fun exitNavigation() {
+        navigationGeneration++
         initialRouteJob?.cancel()
+        rerouteJob?.cancel(); rerouting = false
+        _ui.update { it.copy(recalculating = false) }
         destLat = null
         destLng = null
         route = null
@@ -630,9 +648,10 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
             return
         }
         lastInitialRouteAttempt = android.os.SystemClock.elapsedRealtime()
+        val generation = navigationGeneration
         initialRouteJob = viewModelScope.launch {
             val r = Router.route(GeoPoint(loc.latitude, loc.longitude), GeoPoint(destLatV, destLngV))
-            if (!isActive || destLat != destLatV || destLng != destLngV) return@launch
+            if (!isActive || navigationGeneration != generation || destLat != destLatV || destLng != destLngV) return@launch
             if (r != null) {
                 route = r
                 tiles.prefetchRoute(r.geometry)
@@ -646,8 +665,18 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
 
     // ── Map controls ────────────────────────────────────────────────────────
 
-    fun zoomIn()  { zoom = (zoom + 1).coerceAtMost(20); _ui.value = _ui.value.copy(mapZoom = zoom) }
-    fun zoomOut() { zoom = (zoom - 1).coerceAtLeast(11); _ui.value = _ui.value.copy(mapZoom = zoom) }
+    fun zoomIn() = changeZoom(1)
+    fun zoomOut() = changeZoom(-1)
+    private fun changeZoom(delta: Int) {
+        val previous = zoom
+        val next = (previous + delta).coerceIn(11, 20)
+        if (next == previous) return
+        val factor = if (next > previous) 2f else 0.5f
+        panX *= factor; panY *= factor
+        zoom = next
+        interactionUntil = android.os.SystemClock.elapsedRealtime() + 2_000L
+        _ui.update { it.copy(mapZoom = next) }
+    }
     fun panBy(dx: Float, dy: Float) = manualPan(dx, dy)
     fun recenter() {
         panX = 0f; panY = 0f; followMode = true
@@ -672,8 +701,10 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
         val nalProc    = NalProcessor { nal, _ ->
             packetizer.packetize(nal, endOfAU = true, wallClockMs = System.currentTimeMillis())
         }
+        encodedFrames.set(0)
         val onEncoded: (ByteArray, Boolean) -> Unit = { annexB, _ ->
             nalProc.process(annexB)
+            encodedFrames.incrementAndGet()
             // Atomic update: this runs on the encoder's callback thread, concurrent with the
             // frame loop's _ui writes — a plain copy() read-modify-write would drop updates.
             _ui.update { it.copy(frameCount = it.frameCount + 1) }
@@ -693,9 +724,12 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
         streamJob = viewModelScope.launch(Dispatchers.Default) {
             var lastPrefetch = 0L
             var failures = 0
+            var fpsAt = android.os.SystemClock.elapsedRealtime()
+            var fpsCount = 0
             // The loop must NEVER die silently: the session's heartbeats keep the dash
             // connected, so a dead frame loop = frozen map with the connection "up".
             while (isActive && session.state.value == DashState.STREAMING) {
+                val frameStart = android.os.SystemClock.elapsedRealtime()
                 try {
                     tick()
                     // Push the (possibly cached) frame to the encoder at a steady 4 fps.
@@ -730,7 +764,17 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
                     }
                 }
                 // Dynamic pacing: buttery while moving, throttled when stopped (power).
-                delay(1000L / (if (camMoving) FPS_MOVING else FPS_IDLE))
+                val now = android.os.SystemClock.elapsedRealtime()
+                if (now - fpsAt >= 2_000L) {
+                    val count = encodedFrames.get()
+                    val fps = (count - fpsCount) * 1000f / (now - fpsAt)
+                    fpsCount = count; fpsAt = now
+                    _ui.update { it.copy(effectiveFps = fps, telemetrySamples = telemetry.count, telemetryCapture = telemetry.active) }
+                }
+                val fast = camMoving || now < interactionUntil
+                val target = if (fast && _ui.value.thermal !in listOf("Hot", "Throttling")) FPS_MOVING else FPS_IDLE
+                // Deadline pacing: rendering time is part of the frame interval.
+                delay((1000L / target - (now - frameStart)).coerceAtLeast(1L))
             }
         }
     }
@@ -762,11 +806,9 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
             remainingM = ns.remainingM
             val headingKnown = loc.hasBearing() && loc.speed >= 1.5f
             val headingOff = headingKnown && angleDelta(loc.bearing, ns.heading) > 50f
-            offRoute = when {
-                ns.snapDist > 150.0 -> true
-                ns.snapDist > 70.0 -> headingOff
-                else -> false
-            }
+            val fresh = loc.accuracy <= 25f && System.currentTimeMillis() - loc.time <= 3_000L
+            offRoute = fresh && (ns.snapDist > maxOf(45.0, loc.accuracy * 2.5) ||
+                (headingOff && ns.snapDist > maxOf(22.0, loc.accuracy * 1.5)))
             // NOTE: no marker snapping. Raw GPS is accurate; snapping to the route
             // polyline pinned the rider onto a parallel road in dense areas (showed
             // "Indira Enclave" when actually at "Isha"). trackProgress is still used
@@ -815,7 +857,7 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
         }
 
         // Publish nav figures to the phone UI.
-        _ui.value = _ui.value.copy(
+        _ui.update { it.copy(
             hasGps = loc != null,
             gpsStatus = gpsStatus,
             riderLat = matchedLat,
@@ -825,7 +867,7 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
             etaMinutes = etaSec?.let { (it / 60.0).toInt() },
             maneuver = null,
             offRoute = offRoute,
-        )
+        ) }
 
         updateThermal()
 
@@ -890,18 +932,19 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
                 append(_ui.value.wallpaperGalleryIndex)
                 append(wallpaperFrameRevision)
             } else {
-                append("nav"); append(infoPage); append(gpsStatus)
+                append("nav"); append(infoPage); append(gpsStatus); append(_ui.value.recalculating)
                 append((loc?.speed?.times(3.6f) ?: 0f).toInt())
                 if (infoPage == 1) append((sessionDistanceM / 100).toInt())
             }
             // High resolution (6 dp ≈ 0.1 m, 0.1° heading) so every smoothed step redraws
             // for buttery motion. Safe from standstill jitter because the camera is fed the
             // SMOOTHED position (which settles and stops), not raw GPS.
-            append("%.6f".format(centerLat)); append("%.6f".format(centerLng))
+            append((centerLat * 1e6).toLong()); append(":"); append((centerLng * 1e6).toLong()); append(":")
             append(zoom); append(panX.toInt()); append(panY.toInt())
             append(if (headingUp) (camHeading * 10).toInt() else 0)
             append(remainingM?.let { (it / 100).toInt() } ?: -1) // 100 m resolution to avoid jitter
-            append(if (r != null) r.geometry.size else 0)
+            append(if (r != null) System.identityHashCode(r) else 0)
+            append(tiles.revision)
             append(CallInfoProvider.incomingCall.value?.takeIf { it.incoming }?.caller.orEmpty())
         }
         val now = System.currentTimeMillis()
@@ -922,23 +965,30 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
         if (!offRoute || loc == null || dLat == null || dLng == null) { offRouteSince = 0L; return }
         val now = System.currentTimeMillis()
         if (offRouteSince == 0L) offRouteSince = now
-        if (now - offRouteSince < 4_000 || now - lastRerouteAt < 12_000 || rerouting) return
+        if (now - offRouteSince < 1_500L || now - lastRerouteAt < 5_000L || rerouting) return
         lastRerouteAt = now
         rerouting = true
-        DebugLog.i("DashViewModel") { "Off-route ${(now - offRouteSince) / 1000}s → rerouting" }
-        viewModelScope.launch {
-            val r = Router.route(GeoPoint(loc.latitude, loc.longitude), GeoPoint(dLat, dLng))
-            if (r != null) {
-                route = r
-                progressM = 0.0
-                offRouteSince = 0L
-                tiles.prefetchRoute(r.geometry)
-                _ui.value = _ui.value.copy(hasRoute = true, routePoints = r.geometry)
-                DebugLog.i("DashViewModel") { "Reroute ok: ${r.geometry.size} pts, ${r.totalMeters.toInt()} m" }
-            } else {
-                DebugLog.w("DashViewModel") { "Reroute failed (no internet?)" }
+        val generation = navigationGeneration
+        _ui.update { it.copy(recalculating = true) }
+        rerouteJob = viewModelScope.launch {
+            try {
+                val replacement = Router.route(GeoPoint(loc.latitude, loc.longitude), GeoPoint(dLat, dLng))
+                if (!isActive || generation != navigationGeneration) return@launch
+                if (replacement != null) {
+                    route = replacement
+                    progressM = 0.0
+                    offRouteSince = 0L
+                    smoothEtaSec = 0.0; etaArrivalMs = 0L
+                    voice.resetTrip()
+                    _ui.update { it.copy(hasRoute = true, routePoints = replacement.geometry) }
+                    // Visible tiles take priority; no route-wide bulk prefetch on deviation.
+                }
+            } finally {
+                if (generation == navigationGeneration) {
+                    rerouting = false
+                    _ui.update { it.copy(recalculating = false) }
+                }
             }
-            rerouting = false
         }
     }
 
@@ -1049,6 +1099,11 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
         dashboardText.textSize = 11f
         canvas.drawRoundRect(x-28f, y-10f, x+28f, y+7f, 7f, 7f, dashboardBg)
         canvas.drawText("RPM --", x, y+2f, dashboardText)
+        if (_ui.value.recalculating) {
+            dashboardText.textSize = 12f
+            canvas.drawRoundRect(x-62f, y+10f, x+62f, y+30f, 7f, 7f, dashboardBg)
+            canvas.drawText("Recalculando rota", x, y+24f, dashboardText)
+        }
         if (infoPage == 0) return
         val speed = if (gpsStatus == GpsStatus.GOOD && loc != null && loc.hasSpeed())
             "%.0f km/h GPS".format(loc.speed * 3.6f) else "-- km/h GPS"
@@ -1058,7 +1113,7 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
             2 -> "CONSUMO / AUTONOMIA" to "-- km/l | -- km"
             else -> "MOTOR / TRIPS ECU" to "-- C | A/B --"
         }
-        val top = y + 28f
+        val top = y + (if (_ui.value.recalculating) 35f else 28f)
         canvas.drawRoundRect(x-82f, top, x+82f, top+49f, 9f, 9f, dashboardBg)
         dashboardText.textSize = 10f
         canvas.drawText(title, x, top+12f, dashboardText)
@@ -1167,7 +1222,7 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
             PowerManager.THERMAL_STATUS_SEVERE, PowerManager.THERMAL_STATUS_CRITICAL -> "Hot"
             else -> "Throttling"
         }
-        if (label != _ui.value.thermal) _ui.value = _ui.value.copy(thermal = label)
+        if (label != _ui.value.thermal) _ui.update { it.copy(thermal = label) }
     }
 
     // ── Helpers ──────────────────────────────────────────────────────────────
@@ -1185,7 +1240,21 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
         return kotlin.math.abs(delta)
     }
 
+    fun startTelemetryCapture() {
+        telemetry.start()
+        _ui.update { it.copy(telemetryCapture = true, telemetrySamples = 0) }
+    }
+    fun stopTelemetryCapture(): String {
+        val data = telemetry.finish()
+        _ui.update { it.copy(telemetryCapture = false, telemetrySamples = telemetry.count) }
+        return data
+    }
+
     private fun teardown() {
+        telemetry.stop()
+        navigationGeneration++
+        initialRouteJob?.cancel(); rerouteJob?.cancel(); rerouting = false
+        _ui.update { it.copy(recalculating = false, telemetryCapture = false, effectiveFps = 0f) }
         streamJob?.cancel(); streamJob = null
         stopMediaForwarding()
         encoder?.release(); encoder = null
