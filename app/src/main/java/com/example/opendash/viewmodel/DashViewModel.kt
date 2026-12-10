@@ -311,6 +311,7 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
     // ── Connection ─────────────────────────────────────────────────────────
 
     fun connect() {
+        if (_ui.value.stage == ConnStage.STREAMING || _ui.value.stage == ConnStage.AUTH || _ui.value.stage == ConnStage.WIFI) return
         userWantsConnection = true
         _ui.value = _ui.value.copy(errorMessage = null)
         DashKeepAliveService.start(getApplication())
@@ -369,6 +370,11 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
                 if (loc != null) {
                     recorder.add(loc.latitude, loc.longitude, loc.speed, loc.accuracy, loc.time)
                     sessionDistanceM = recorder.currentDistanceMeters
+                    val lat = destLat; val lng = destLng
+                    if (lat != null && lng != null && route == null && initialRouteJob?.isActive != true &&
+                        (lastInitialRouteAttempt == 0L || android.os.SystemClock.elapsedRealtime() - lastInitialRouteAttempt > 20_000L)) {
+                        fetchRoute(lat, lng)
+                    }
                 }
             }
         }
@@ -552,7 +558,7 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private fun isIdleWallpaperMode(): Boolean =
-        destLat == null && destLng == null && route == null && !_ui.value.wallpaperPath.isNullOrBlank()
+        false // Map-only edition: never substitute wallpaper for the live map.
 
     private fun isNextWallpaperButton(code: Int): Boolean =
         code == 0x06 || code == 0x09 || code == 0x22
@@ -589,6 +595,7 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
 
     /** Drop the destination/route → free roam. The map keeps streaming and follows the rider. */
     fun exitNavigation() {
+        initialRouteJob?.cancel()
         destLat = null
         destLng = null
         route = null
@@ -613,14 +620,19 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /** Compute the road route now (while internet is reachable) and cache it. */
+    private var initialRouteJob: Job? = null
+    private var lastInitialRouteAttempt = 0L
     private fun fetchRoute(destLatV: Double, destLngV: Double) {
+        initialRouteJob?.cancel()
         val loc = location.lastKnown()
         if (loc == null) {
             DebugLog.w("DashViewModel") { "fetchRoute: no origin location yet" }
             return
         }
-        viewModelScope.launch {
+        lastInitialRouteAttempt = android.os.SystemClock.elapsedRealtime()
+        initialRouteJob = viewModelScope.launch {
             val r = Router.route(GeoPoint(loc.latitude, loc.longitude), GeoPoint(destLatV, destLngV))
+            if (!isActive || destLat != destLatV || destLng != destLngV) return@launch
             if (r != null) {
                 route = r
                 tiles.prefetchRoute(r.geometry)
@@ -675,7 +687,7 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
         camInit = false; lastTickNs = 0L; lastFixTime = 0L
 
         session.startStreaming()
-        startMediaForwarding()
+        // Map-only edition: do not subscribe to media or call notifications.
         if (route != null) location.location.value?.let { tiles.prefetch(it.latitude, it.longitude) }
 
         streamJob = viewModelScope.launch(Dispatchers.Default) {

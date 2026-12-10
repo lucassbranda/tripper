@@ -38,7 +38,7 @@ fun RouteScreen(
 ) {
     val routeState by routeViewModel.state.collectAsState()
     val dest       = routeState.destination
-    val destName   = dest?.name?.ifBlank { "Shared location" } ?: "Shared location"
+    val destName   = dest?.name?.ifBlank { "Selecione um destino" } ?: "Shared location"
     val destSub    = when {
         dest?.lat != null && dest.lng != null ->
             "%.5f, %.5f".format(dest.lat, dest.lng)
@@ -55,7 +55,8 @@ fun RouteScreen(
         com.example.opendash.dash.nav.VoiceMode.CHIME -> "Chime only"
         com.example.opendash.dash.nav.VoiceMode.FULL  -> "Full TTS"
     }
-    var destinationQuery by remember { mutableStateOf("") }
+    var destinationQuery by remember { mutableStateOf(dest?.name.orEmpty()) }
+    val focus = androidx.compose.ui.platform.LocalFocusManager.current
     var sent by remember { mutableStateOf(false) }
     var showSave by remember { mutableStateOf(false) }
     var editing by remember { mutableStateOf<com.example.opendash.data.SavedLocation?>(null) }
@@ -68,11 +69,15 @@ fun RouteScreen(
     }
 
     Column(Modifier.fillMaxSize()) {
+        Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)) {
+            OutlinedTextField(value = destinationQuery, onValueChange = { destinationQuery = it }, label = { Text("Buscar endereço ou destino") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+            OpenDashBtn("Buscar destino", onClick = { focus.clearFocus(); routeViewModel.searchDestination(destinationQuery) }, icon = OpenDashIcons.Search, enabled = destinationQuery.isNotBlank() && !routeState.isResolving, modifier = Modifier.fillMaxWidth().padding(top = 6.dp))
+        }
         // Map preview (top 46%)
         Box(
             Modifier
                 .fillMaxWidth()
-                .fillMaxHeight(0.46f)
+                .fillMaxHeight(0.32f)
                 .background(MapBase),
         ) {
             // Real Google Maps preview — destination pin + route line.
@@ -105,7 +110,7 @@ fun RouteScreen(
                 )
                 Spacer(Modifier.width(12.dp))
                 OpenDashChip(
-                    if (routeState.isResolving) "Resolving link…" else "Destino / Navegacao",
+                    if (routeState.isResolving) "Buscando…" else "Destino / Navegacao",
                     tone = if (routeState.isResolving) ChipTone.Gold else ChipTone.Neutral,
                     icon = OpenDashIcons.Share,
                     modifier = Modifier.background(Color(0xB30D0F11), CircleShape),
@@ -135,24 +140,22 @@ fun RouteScreen(
 
             Spacer(Modifier.height(12.dp))
 
-            OutlinedTextField(
-                value = destinationQuery,
-                onValueChange = { destinationQuery = it },
-                label = { Text("Buscar destino ou endereco") },
-                singleLine = true,
-                modifier = Modifier.fillMaxWidth(),
-            )
-            OpenDashBtn(
-                label = "Buscar destino",
-                onClick = { routeViewModel.searchDestination(destinationQuery) },
-                icon = OpenDashIcons.Navi,
-                enabled = destinationQuery.isNotBlank() && !routeState.isResolving && !routeState.routing,
-                modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp),
-            )
-            if (dest != null && dest.lat == null && !routeState.isResolving) {
-                Text("Destino nao localizado. Tente um endereco completo.", color = TextMid, fontSize = 12.sp)
+            routeState.searchError?.let { Text(it, color = TextMid, fontSize = 13.sp) }
+            if (routeState.isResolving) Text("Buscando locais...", color = TextMid, fontSize = 13.sp)
+            if (routeState.searchResults.isNotEmpty()) {
+                Eyebrow("Selecione o destino")
+                routeState.searchResults.forEach { result ->
+                    OpenDashRow(result.name, icon = OpenDashIcons.LocationPin,
+                        trailingIcon = true, onClick = { routeViewModel.chooseSearchResult(result) })
+                    OpenDashDivider(Modifier.padding(horizontal = 4.dp))
+                }
+                Spacer(Modifier.height(12.dp))
             }
-            Eyebrow("Destination", Modifier.padding(bottom = 6.dp))
+            if (dest?.lat != null && dest.lng != null && !routeState.isResolving) {
+                OpenDashBtn("Iniciar navegação", onClick = { sent = true }, icon = OpenDashIcons.Navi,
+                    enabled = !sent, modifier = Modifier.fillMaxWidth().padding(bottom = 12.dp))
+            }
+            Eyebrow("Destino", Modifier.padding(bottom = 6.dp))
 
             Row(verticalAlignment = Alignment.Top) {
                 Box(
@@ -241,7 +244,7 @@ fun RouteScreen(
                     sent                   -> "Starting navigation…"
                     routeState.isResolving -> "Resolving destination…"
                     routeState.routing     -> "Finding route…"
-                    else                   -> "Start navigation"
+                    else                   -> "Iniciar navegação"
                 },
                 onClick = { sent = true },
                 icon = if (sent) OpenDashIcons.Check else OpenDashIcons.Navi,
@@ -254,7 +257,7 @@ fun RouteScreen(
             if (canStart) {
                 Spacer(Modifier.height(10.dp))
                 OpenDashBtn(
-                    label = "Save this destination",
+                    label = "Salvar destino",
                     onClick = { showSave = true },
                     icon = OpenDashIcons.Pin,
                     variant = BtnVariant.Ghost,

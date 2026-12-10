@@ -41,11 +41,8 @@ import com.example.opendash.viewmodel.RouteViewModel
 sealed class Screen(val route: String) {
     object Login    : Screen("login")
     object Home     : Screen("home")
-    object Vehicles : Screen("vehicles")
-    object Expenses : Screen("expenses")
     object Route    : Screen("route")
     object Dash     : Screen("dash")
-    object Garage   : Screen("garage")
     object Rides    : Screen("rides")
     object Settings : Screen("settings")
 }
@@ -53,15 +50,13 @@ sealed class Screen(val route: String) {
 private data class NavTab(val screen: Screen, val icon: ImageVector, val label: String)
 
 private val bottomTabs = listOf(
-    NavTab(Screen.Home,   OpenDashIcons.Home,    "Home"),
-    NavTab(Screen.Vehicles, OpenDashIcons.Motor, "Vehicles"),
-    NavTab(Screen.Expenses, OpenDashIcons.Chart, "Expenses"),
-    NavTab(Screen.Garage, OpenDashIcons.Wrench,  "Garage"),
-    NavTab(Screen.Settings, OpenDashIcons.Gear, "More"),
+    NavTab(Screen.Home, OpenDashIcons.Home, "Início"),
+    NavTab(Screen.Dash, OpenDashIcons.Dash, "Mapa"),
+    NavTab(Screen.Settings, OpenDashIcons.Gear, "Ajustes"),
 )
 
 private val bottomRoutes = bottomTabs.map { it.screen.route }
-private val homeChildRoutes = listOf(Screen.Route.route, Screen.Dash.route, Screen.Rides.route)
+private val homeChildRoutes = listOf(Screen.Route.route, Screen.Rides.route)
 private val shellRoutes = bottomRoutes + homeChildRoutes
 
 @Composable
@@ -78,7 +73,6 @@ fun AppNavigation(
     val showBottomNav = currentRoute in shellRoutes
     val canSwipeBottomTabs = currentRoute in bottomRoutes
 
-    val garageTab by appViewModel.garageTab.collectAsState()
     val routeState by routeViewModel.state.collectAsState()
 
     // Single source of truth for connection status: the real dash stage. Fixes Home
@@ -137,25 +131,11 @@ fun AppNavigation(
         Box(
             Modifier
                 .weight(1f)
-                .pointerInput(canSwipeBottomTabs, currentRoute) {
-                    if (!canSwipeBottomTabs) return@pointerInput
-                    var dragX = 0f
-                    detectHorizontalDragGestures(
-                        onDragStart = { dragX = 0f },
-                        onHorizontalDrag = { _, amount -> dragX += amount },
-                        onDragEnd = {
-                            val currentIndex = bottomRoutes.indexOf(currentRoute)
-                            if (currentIndex == -1 || kotlin.math.abs(dragX) < 80f) return@detectHorizontalDragGestures
-                            val nextIndex = if (dragX < 0) currentIndex + 1 else currentIndex - 1
-                            val next = bottomTabs.getOrNull(nextIndex)?.screen ?: return@detectHorizontalDragGestures
-                            navigateTopLevel(next)
-                        },
-                    )
-                }
+
         ) {
             NavHost(
                 navController = navController,
-                startDestination = Screen.Login.route,
+                startDestination = Screen.Home.route,
                 enterTransition = {
                     val direction = transitionDirection(initialState.destination.route, targetState.destination.route)
                     slideInHorizontally(tween(350)) { width -> width * direction } + fadeIn(tween(350))
@@ -173,22 +153,6 @@ fun AppNavigation(
                     slideOutHorizontally(tween(200)) { width -> width * direction } + fadeOut(tween(200))
                 },
             ) {
-                composable(Screen.Login.route) {
-                    LoginScreen(
-                        authViewModel = authViewModel,
-                        onSignedIn = {
-                            navController.navigate(Screen.Home.route) {
-                                popUpTo(Screen.Login.route) { inclusive = true }
-                            }
-                        },
-                        onSkip = {
-                            navController.navigate(Screen.Home.route) {
-                                popUpTo(Screen.Login.route) { inclusive = true }
-                            }
-                        },
-                    )
-                }
-
                 composable(Screen.Home.route) {
                     HomeScreen(
                         conn = conn,
@@ -197,20 +161,11 @@ fun AppNavigation(
                                 "route" -> navController.navigate(Screen.Route.route)
                                 "dash" -> navController.navigate(Screen.Dash.route)
                                 "rides" -> navController.navigate(Screen.Rides.route)
-                                "garage" -> navController.navigate(Screen.Garage.route)
                                 "settings" -> navController.navigate(Screen.Settings.route)
                             }
                         },
                         routeViewModel = routeViewModel,
                     )
-                }
-
-                composable(Screen.Vehicles.route) {
-                    VehiclesScreen()
-                }
-
-                composable(Screen.Expenses.route) {
-                    ExpensesScreen()
                 }
 
                 composable(Screen.Route.route) {
@@ -225,7 +180,7 @@ fun AppNavigation(
                             )
                             // Start navigation: open the dash view and begin the
                             // WiFi → auth → stream flow (no-op if already streaming).
-                            dashViewModel.connect()
+                            // DashScreen gates connection on Android runtime permissions.
                             navController.navigate(Screen.Dash.route) {
                                 popUpTo(Screen.Home.route)
                             }
@@ -235,13 +190,6 @@ fun AppNavigation(
 
                 composable(Screen.Dash.route) {
                     DashScreen(vm = dashViewModel)
-                }
-
-                composable(Screen.Garage.route) {
-                    GarageScreen(
-                        tab = garageTab,
-                        onTabChange = { appViewModel.setGarageTab(it) },
-                    )
                 }
 
                 composable(Screen.Rides.route) {
@@ -254,11 +202,7 @@ fun AppNavigation(
                         onConnChange = { appViewModel.setConn(it) },
                         authViewModel = authViewModel,
                         dashViewModel = dashViewModel,
-                        onSignedOut = {
-                            navController.navigate(Screen.Login.route) {
-                                popUpTo(0) { inclusive = true }
-                            }
-                        },
+                        onSignedOut = { navigateHome() },
                         onBack = { navController.navigate(Screen.Home.route) { launchSingleTop = true } },
                     )
                 }
@@ -285,9 +229,6 @@ private fun navOrderIndex(route: String?): Int = when (route) {
     Screen.Route.route -> 1
     Screen.Dash.route -> 2
     Screen.Rides.route -> 3
-    Screen.Vehicles.route -> 10
-    Screen.Expenses.route -> 20
-    Screen.Garage.route -> 30
     Screen.Settings.route -> 40
     else -> 0
 }

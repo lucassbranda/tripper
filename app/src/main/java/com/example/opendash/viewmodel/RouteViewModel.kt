@@ -26,6 +26,8 @@ data class RouteState(
     val destination: SharedLocation? = null,
     val isResolving: Boolean = false,
     val pendingNavigate: Boolean = false,
+    val searchResults: List<SharedLocation> = emptyList(),
+    val searchError: String? = null,
     // Real routing results
     val route: Route? = null,
     val routing: Boolean = false,
@@ -82,17 +84,36 @@ class RouteViewModel(app: Application) : AndroidViewModel(app) {
 
     fun searchDestination(query: String) {
         val name = query.trim()
-        if (name.isBlank() || _state.value.isResolving) return
+        if (name.isBlank()) return
         _state.value = RouteState(destination = SharedLocation(name = name), isResolving = true)
         viewModelScope.launch {
-            val coords = geocode(name)
+            val results = withContext(Dispatchers.IO) {
+                try {
+                    if (!Geocoder.isPresent()) emptyList() else
+                        Geocoder(getApplication(), Locale.getDefault()).getFromLocationName(name, 5)
+                            .orEmpty().filter { it.hasLatitude() && it.hasLongitude() }
+                            .map { a ->
+                                SharedLocation(
+                                    name = a.getAddressLine(0)?.takeIf { it.isNotBlank() } ?: name,
+                                    lat = a.latitude, lng = a.longitude,
+                                )
+                            }.distinctBy { it.lat to it.lng }
+                } catch (_: Exception) { emptyList<SharedLocation>() }
+            }
             if (_state.value.destination?.name != name || !_state.value.isResolving) return@launch
             _state.value = RouteState(
-                destination = SharedLocation(name = name, lat = coords?.first, lng = coords?.second),
-                isResolving = false,
+                destination = SharedLocation(name = name),
+                searchResults = results,
+                searchError = if (results.isEmpty()) "Nenhum destino encontrado. Confira a internet e tente um endereço completo." else null,
             )
-            if (coords != null) computeRoute(coords.first, coords.second)
         }
+    }
+
+    fun chooseSearchResult(result: SharedLocation) {
+        val lat = result.lat ?: return
+        val lng = result.lng ?: return
+        _state.value = RouteState(destination = result)
+        computeRoute(lat, lng)
     }
 
     fun handleSharedText(text: String) {
@@ -160,6 +181,7 @@ class RouteViewModel(app: Application) : AndroidViewModel(app) {
                 GeoPoint(origin.latitude, origin.longitude),
                 GeoPoint(destLat, destLng),
             )
+            if (_state.value.destination?.lat != destLat || _state.value.destination?.lng != destLng) return@launch
             _state.value = if (r != null) _state.value.copy(
                 route = r,
                 routing = false,

@@ -24,23 +24,6 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
 
-        // Firestore sync follows sign-in: start mirroring/listening when signed in,
-        // stop on sign-out. Only wired when Firebase is configured (bring-your-own-project);
-        // otherwise the app runs fully local with no sync.
-        val sync = SyncRepository.get(applicationContext)
-        if (com.example.opendash.data.FirebaseGate.isConfigured(applicationContext)) {
-            authListener = FirebaseAuth.AuthStateListener { fa ->
-                if (fa.currentUser != null) sync.startSync() else sync.stopSync()
-            }.also { FirebaseAuth.getInstance().addAuthStateListener(it) }
-        }
-
-        // Maintenance reminders on app open (fires even if the Garage screen is never opened).
-        Thread {
-            com.example.opendash.data.MaintenanceNotifier.check(
-                applicationContext, sync.maintenanceItems(), sync.odometer()
-            )
-        }.start()
-
         handleIntent(intent)
         setContent {
             OpenDashTheme {
