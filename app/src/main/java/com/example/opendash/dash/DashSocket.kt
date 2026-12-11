@@ -41,6 +41,8 @@ class DashSocket(private val network: android.net.Network? = null) : AutoCloseab
     private val rtpSocket: DatagramSocket
 
     private val seq = AtomicInteger(0)
+    // Exactly one RX coroutine per socket; reuse the datagram and its backing array.
+    private val receiveBuffer = DatagramPacket(ByteArray(BUF), BUF)
 
     init {
         var tx:  DatagramSocket? = null
@@ -73,7 +75,7 @@ class DashSocket(private val network: android.net.Network? = null) : AutoCloseab
     /** Send a K1G control packet (seq patched here, like K1GTx in the reference). */
     fun send(data: ByteArray) {
         val pkt = K1GPacket.patchSeq(data, seq.getAndIncrement())
-        DebugLog.d(TAG) { "TX →$BROADCAST:$CTRL_PORT  ${pkt.size}B  ${pkt.hex()}" }
+        // Hot control/ACK path: do not format a hex dump per packet.
         // UDP fire-and-forget: a dropped/unreachable link (ENETUNREACH, EBADF) must never
         // crash the app — the session will fail and reconnect.
         try {
@@ -97,11 +99,12 @@ class DashSocket(private val network: android.net.Network? = null) : AutoCloseab
      * session instead of letting the exception crash the whole app.
      */
     suspend fun receive(): ByteArray? = withContext(Dispatchers.IO) {
-        val buf = DatagramPacket(ByteArray(BUF), BUF)
+        val buf = receiveBuffer
+        buf.length = BUF
         return@withContext try {
             rxSocket.receive(buf)
             val bytes = buf.data.copyOf(buf.length)
-            DebugLog.d(TAG) { "RX ←${buf.address?.hostAddress}:${buf.port}  ${bytes.size}B  ${bytes.hex()}" }
+            // Detailed event logging remains in DashSession; skip redundant hex formatting.
             bytes
         } catch (_: java.net.SocketTimeoutException) {
             null

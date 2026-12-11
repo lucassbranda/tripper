@@ -199,7 +199,7 @@ fun DashScreen(vm: DashViewModel = viewModel()) {
                         Text(
                             when (ui.stage) {
                                 ConnStage.OFFLINE -> "Connect to Tripper Dash"
-                                ConnStage.WIFI    -> "Joining ${ui.ssid}…"
+                                ConnStage.WIFI    -> "Conectando / reconectando…"
                                 ConnStage.AUTH    -> "Authenticating with dash…"
                                 ConnStage.ERROR   -> "Connection failed"
                                 ConnStage.STREAMING -> "Streaming"
@@ -209,8 +209,8 @@ fun DashScreen(vm: DashViewModel = viewModel()) {
                         Text(
                             when (ui.stage) {
                                 ConnStage.OFFLINE -> "WiFi + handshake + stream, one tap"
-                                ConnStage.WIFI    -> "Accept the system dialog if it appears"
-                                ConnStage.AUTH    -> "Handshaking with firmware 11.63…"
+                                ConnStage.WIFI    -> ui.errorMessage ?: "Aguardando a moto. Autorize o Wi-Fi se o Android solicitar."
+                                ConnStage.AUTH    -> "Restabelecendo a sessão com o painel…"
                                 ConnStage.ERROR   -> ui.errorMessage ?: "See Logcat tag DashSession"
                                 ConnStage.STREAMING -> ""
                             },

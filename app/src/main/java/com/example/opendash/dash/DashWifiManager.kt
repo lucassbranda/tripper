@@ -79,6 +79,9 @@ class DashWifiManager(
     private var pendingPassword = ""
     private var pendingPrefix = false
     private var resolvedSsid: String? = null
+    private var hasConnected = false
+    private var retryAttempt = 0
+    var onLinkLost: (() -> Unit)? = null
 
     /**
      * When we connect by prefix (any RE_* dash), the exact SSID is only known once the
@@ -97,6 +100,8 @@ class DashWifiManager(
      *   any rider's Tripper without hardcoding their SSID. When false, exact-match.
      */
     fun connect(ssid: String, password: String = "", prefixMatch: Boolean = false) {
+        reconnectJob?.cancel()
+        hasConnected = false; retryAttempt = 0
         wantConnected    = true
         pendingSsid      = ssid
         pendingPassword  = password
@@ -125,6 +130,7 @@ class DashWifiManager(
     fun disconnect() {
         DebugLog.i(TAG) { "Disconnect requested" }
         wantConnected = false
+        hasConnected = false; retryAttempt = 0
         reconnectJob?.cancel()
         release()
         _state.value = WifiState()
@@ -134,6 +140,7 @@ class DashWifiManager(
 
     private fun requestNetwork() {
         release()
+        resolvedSsid = null
         DebugLog.i(TAG) {
             "Requesting WiFi: '$pendingSsid' " +
                 "(${if (pendingPrefix) "prefix" else "exact"}, password=${if (pendingPassword.isBlank()) "none" else "set"})"
@@ -158,6 +165,9 @@ class DashWifiManager(
             // REQUESTING and let onCapabilitiesChanged (or the polling fallback) resolve
             // the real SSID before we tell the session to connect.
             override fun onAvailable(network: Network) {
+                if (networkCallback !== this || !wantConnected) return
+                if (this@DashWifiManager.network != null && this@DashWifiManager.network != network) onLinkLost?.invoke()
+                hasConnected = true; retryAttempt = 0
                 this@DashWifiManager.network = network
                 reconnectJob?.cancel()
                 val resolved = resolveSsid(network)
@@ -191,6 +201,7 @@ class DashWifiManager(
             // FIX: Log when transportInfo is null so adb output is diagnostic,
             // rather than silently returning and leaving state stuck at REQUESTING.
             override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
+                if (networkCallback !== this || !wantConnected || this@DashWifiManager.network != network) return
                 val info = caps.transportInfo as? WifiInfo
                 DebugLog.i(TAG) {
                     "onCapabilitiesChanged network=$network " +
@@ -217,6 +228,7 @@ class DashWifiManager(
             }
 
             override fun onUnavailable() {
+                if (networkCallback !== this || !wantConnected) return
                 DebugLog.w(TAG) { "WiFi unavailable — SSID not found or user declined" }
                 this@DashWifiManager.network = null
                 _state.value = WifiState(
@@ -224,17 +236,22 @@ class DashWifiManager(
                     ssid   = pendingSsid,
                     error  = "Falha ou tempo esgotado na conexão Wi-Fi com '$pendingSsid'. Verifique se o painel está ligado, a senha e a solicitação do Android.",
                 )
-                // Don't auto-retry onUnavailable; user must try again
-                wantConnected = false
+                // Retry only a previously established link. First-time rejection stays manual.
+                if (hasConnected) {
+                    _state.value = WifiState(WifiConnStatus.REQUESTING, pendingSsid, "Aguardando o retorno da moto…")
+                    scheduleReconnect()
+                } else wantConnected = false
             }
 
             override fun onLost(network: Network) {
+                if (networkCallback !== this || !wantConnected || this@DashWifiManager.network != network) return
                 DebugLog.w(TAG) { "WiFi link lost — reconnecting in ${RECONNECT_DELAY}ms" }
                 this@DashWifiManager.network = null
+                onLinkLost?.invoke()
                 _state.value = WifiState(
                     status = WifiConnStatus.REQUESTING,
                     ssid   = pendingSsid,
-                    error  = "Link lost — reconnecting…",
+                    error  = "Moto desconectada; aguardando reconexão…",
                 )
                 if (wantConnected) scheduleReconnect()
             }
@@ -258,12 +275,13 @@ class DashWifiManager(
                     // Give the user time to see the Settings screen and tap the network.
                     delay(5_000)
                     repeat(5) { attempt ->
+                        if (networkCallback !== cb || !wantConnected) return@launch
                         // Stop polling if the callback path already resolved it.
                         if (_state.value.status == WifiConnStatus.CONNECTED
-                            && resolvedSsid != null) return@repeat
+                            && resolvedSsid != null) return@launch
                         val fallbackSsid = tryReadSsidFromActiveWifi()
                         DebugLog.i(TAG) { "Android 11 SSID poll #${attempt + 1}: '$fallbackSsid'" }
-                        if (!fallbackSsid.isNullOrBlank()) {
+                        if (!fallbackSsid.isNullOrBlank() && network != null) {
                             resolvedSsid = fallbackSsid
                             onSsidResolved?.invoke(fallbackSsid)
                             _state.value = WifiState(
@@ -289,7 +307,8 @@ class DashWifiManager(
     private fun scheduleReconnect() {
         reconnectJob?.cancel()
         reconnectJob = scope.launch {
-            delay(RECONNECT_DELAY)
+            val wait = ReconnectPolicy.retryDelay(++retryAttempt)
+            delay(wait)
             if (wantConnected) requestNetwork()
         }
     }
@@ -328,8 +347,9 @@ class DashWifiManager(
     }.getOrNull()
 
     private fun release() {
-        networkCallback?.let { runCatching { cm.unregisterNetworkCallback(it) } }
+        val old = networkCallback
         networkCallback = null
+        old?.let { runCatching { cm.unregisterNetworkCallback(it) } }
         network = null
     }
 }

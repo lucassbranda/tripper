@@ -40,6 +40,8 @@ import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.collectLatest
 
 enum class ConnStage { OFFLINE, WIFI, AUTH, STREAMING, ERROR }
 enum class GpsStatus { GOOD, WEAK, LOST }
@@ -124,6 +126,8 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
     private var mediaObserveJob: Job? = null
 
     private var userWantsConnection = false
+    @Volatile private var reconnectAttempt = 0
+    private var everStreamed = false
 
     // ── Navigation/map state read by the 4 fps frame loop ──
     @Volatile private var destLat: Double? = null
@@ -236,43 +240,54 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
             requestPairingConfirmation(learned)
         }
 
+        // Network callbacks arrive on main; invalidate the old UDP/auth/video session
+        // immediately, even if StateFlow merges rapid Wi-Fi loss/return events.
+        wifiManager.onLinkLost = {
+            streamJob?.cancel()
+            session.disconnect(sendStop = false)
+            location.stop()
+            _ui.update { it.copy(errorMessage = "Moto desligada ou link perdido. Reconexão automática.", activeFps = 0, targetFps = 0, effectiveFps = 0f, decodedFps = 0f) }
+        }
+
         viewModelScope.launch {
-            wifiManager.state.collect { ws ->
-                when (ws.status) {
-                    WifiConnStatus.CONNECTED -> {
-                        refreshStage()
-                        if (userWantsConnection &&
-                            session.state.value in listOf(DashState.IDLE, DashState.ERROR)
-                        ) {
-                            delay(1_200)
-                            // Re-check: the user may have hit Disconnect during the delay.
-                            if (userWantsConnection &&
-                                wifiManager.state.value.status == WifiConnStatus.CONNECTED &&
-                                _ui.value.pendingPairingSsid == null
-                            ) {
-                                val ssid = _ui.value.ssid
-                                if (ssid.isBlank() || ssid == dashConfig.ssidPrefix) {
-                                    DebugLog.w("DashViewModel") { "session.connect() suppressed — SSID '$ssid' not yet resolved, waiting for onSsidResolved" }
-                                } else {
-                                    session.connect(ssid, wifiManager.network)
-                                }
-                            }
+            combine(wifiManager.state, session.state) { wifi, dash -> wifi to dash }
+                .collectLatest { (ws, dash) ->
+                    refreshStage()
+                    if (!userWantsConnection) return@collectLatest
+                    if (ws.status != WifiConnStatus.CONNECTED || wifiManager.network == null) {
+                        if (dash != DashState.IDLE) {
+                            streamJob?.cancel()
+                            session.disconnect(sendStop = false)
                         }
+                        if (everStreamed) location.stop()
+                        if (ws.status == WifiConnStatus.ERROR) _ui.update { it.copy(errorMessage = ws.error) }
+                        return@collectLatest
                     }
-                    WifiConnStatus.ERROR -> { _ui.value = _ui.value.copy(errorMessage = ws.error); refreshStage() }
-                    else -> refreshStage()
+                    if (dash == DashState.READY) {
+                        location.start()
+                        startStream()
+                        return@collectLatest
+                    }
+                    if (dash == DashState.STREAMING) {
+                        everStreamed = true
+                        _ui.update { it.copy(errorMessage = null) }
+                        return@collectLatest
+                    }
+                    if (dash != DashState.IDLE && dash != DashState.ERROR) return@collectLatest
+                    streamJob?.cancel()
+                    if (_ui.value.pendingPairingSsid != null || dashConfig.ssid.isBlank()) return@collectLatest
+                    if (dash == DashState.ERROR) reconnectAttempt++
+                    delay(com.example.opendash.dash.ReconnectPolicy.retryDelay(reconnectAttempt))
+                    if (!userWantsConnection || wifiManager.state.value.status != WifiConnStatus.CONNECTED ||
+                        _ui.value.pendingPairingSsid != null) return@collectLatest
+                    val network = wifiManager.network ?: return@collectLatest
+                    session.connect(dashConfig.ssid, network)
                 }
-            }
         }
 
-        viewModelScope.launch {
-            session.state.collect { state ->
-                refreshStage()
-                if (state == DashState.READY) startStream()
-            }
+        session.onError = { msg ->
+            _ui.update { it.copy(errorMessage = msg) }
         }
-
-        session.onError = { msg -> _ui.value = _ui.value.copy(errorMessage = msg); refreshStage() }
         // Native instrument data and mode selection remain under dash control.
         session.onButton = { btn ->
             interactionUntil = android.os.SystemClock.elapsedRealtime() + 2_000L
@@ -296,7 +311,10 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
         val dash = session.state.value
         val stage = when {
             dash == DashState.STREAMING -> ConnStage.STREAMING
-            dash == DashState.ERROR || wifi == WifiConnStatus.ERROR -> ConnStage.ERROR
+            wifi == WifiConnStatus.ERROR -> ConnStage.ERROR
+            userWantsConnection && wifi == WifiConnStatus.REQUESTING -> ConnStage.WIFI
+            userWantsConnection && wifi == WifiConnStatus.CONNECTED && dash in listOf(DashState.IDLE, DashState.ERROR) -> ConnStage.WIFI
+            dash == DashState.ERROR -> ConnStage.ERROR
             dash == DashState.AUTHENTICATING || dash == DashState.CONNECTING || dash == DashState.READY -> ConnStage.AUTH
             wifi == WifiConnStatus.REQUESTING || wifi == WifiConnStatus.CONNECTED -> ConnStage.WIFI
             else -> ConnStage.OFFLINE
@@ -309,6 +327,7 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
     fun connect() {
         if (_ui.value.stage == ConnStage.STREAMING || _ui.value.stage == ConnStage.AUTH || _ui.value.stage == ConnStage.WIFI) return
         userWantsConnection = true
+        reconnectAttempt = 0; everStreamed = false
         session.respectNativeMode = false
         _ui.update { it.copy(nativeOnly = false, errorMessage = null) }
         DashKeepAliveService.start(getApplication())
@@ -347,6 +366,7 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
 
     fun disconnect() {
         userWantsConnection = false
+        reconnectAttempt = 0; everStreamed = false
         stopRecording()        // a connect→disconnect session = one saved ride
         teardown()
         session.disconnect()
@@ -702,7 +722,8 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
             previous?.join()
             ensureActive()
             if (session.state.value != DashState.READY) return@launch
-            val packetizer = RtpPacketizer { rtpPkt -> session.sendRtp(rtpPkt) }
+            val generation = session.connectionGeneration
+            val packetizer = RtpPacketizer { rtpPkt -> if (session.connectionGeneration == generation) session.sendRtp(rtpPkt) }
             val nalProc = NalProcessor { nal, _ ->
                 packetizer.packetize(nal, endOfAU = true, wallClockMs = System.currentTimeMillis())
             }
@@ -720,10 +741,11 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
                     prepare(activeMode)
                 }
                 ensureActive()
-                if (session.state.value != DashState.READY) return@launch
+                if (session.state.value != DashState.READY || session.connectionGeneration != generation) return@launch
                 var pacer = com.example.opendash.dash.video.StableFramePacer(activeMode)
                 camInit = false; lastTickNs = 0L; lastFixTime = 0L
                 motion.reset(); lastTravelHeading = 0f; lastPhoneUpdate = 0L
+                synchronized(navigationLock) { cachedNav = null; lastNavFix = Long.MIN_VALUE; arrivalCount = 0; arrivalFix = Long.MIN_VALUE }
                 _ui.update { it.copy(activeFps = activeMode.maxFps, targetFps = activeMode.maxFps,
                     frameCount = 0, effectiveFps = 0f, decodedFps = 0f, worstFrameMs = 0L,
                     fpsNotice = if (activeMode != selectedMode) "Codificador: perfil de compatibilidade." else null) }
@@ -737,7 +759,9 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
                 var lastRecovery = 0L
                 var failures = 0
                 var lastReduced = _ui.value.reducedMap
-                while (isActive && session.state.value == DashState.STREAMING) {
+                var lastEncodedAt = android.os.SystemClock.elapsedRealtime()
+                var lastObservedCount = 0
+                while (isActive && session.state.value == DashState.STREAMING && session.connectionGeneration == generation) {
                     val start = android.os.SystemClock.elapsedRealtime()
                     try {
                         val video = enc ?: error("Codificador indisponível")
@@ -769,6 +793,14 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
                         }
                     }
                     val now = android.os.SystemClock.elapsedRealtime()
+                    val outputCount = encodedFrames.get()
+                    if (outputCount != lastObservedCount) { lastObservedCount = outputCount; lastEncodedAt = now }
+                    if (now-lastEncodedAt > 5000L && now-lastRecovery > 15000L) {
+                        // Local encoder stalled: rebuild without restarting Wi-Fi/auth.
+                        enc?.release(); enc = null
+                        enc = prepare(activeMode)
+                        lastEncodedAt = now; lastRecovery = now
+                    }
                     val work = (now-start).coerceAtLeast(0L)
                     workTotal += work; workCount++; worstWork = maxOf(worstWork, work)
                     if (now - fpsAt >= 2000L) {
@@ -777,6 +809,7 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
                         val fps = (count-fpsCount)*1000f/elapsed
                         val decoded = session.decodedFrames
                         val confirmed = (decoded-decodedAt)*1000f/elapsed
+                        if (confirmed > 0f && reconnectAttempt != 0) reconnectAttempt = 0
                         val target = _ui.value.targetFps
                         // Acks are an imperfect proxy for panel display; only react to a sustained severe deficit.
                         lowAckWindows = if (target > 5 && fps >= 4 && confirmed < fps * 0.25f) lowAckWindows+1 else 0
@@ -815,8 +848,10 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
                 throw e
             } catch (e: Exception) {
                 DebugLog.e("DashViewModel", { "Falha de vídeo" }, e)
-                _ui.update { it.copy(errorMessage = "Falha no vídeo. Reconecte com a moto parada.") }
-                session.disconnect()
+                if (session.connectionGeneration == generation) {
+                    _ui.update { it.copy(errorMessage = "Falha no vídeo. Reconectando automaticamente.") }
+                    session.disconnect(sendStop = false)
+                }
             } finally {
                 enc?.release()
             }

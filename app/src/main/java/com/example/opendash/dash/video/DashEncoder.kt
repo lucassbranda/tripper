@@ -120,13 +120,15 @@ class DashEncoder(
                     // Pass EVERY buffer through, including CODEC_CONFIG (SPS/PPS) — the
                     // NAL processor needs the parameter sets to bundle them with each IDR,
                     // otherwise the dash can't initialise its decoder and times out.
-                    if (info.size > 0) {
-                        buf.position(info.offset)
-                        buf.limit(info.offset + info.size)
-                        val data = ByteArray(info.size).also { buf.get(it) }
-                        onEncodedData(data, isKey)
-                    }
-                    codec.releaseOutputBuffer(idx, false)
+                    val data = try {
+                        if (info.size > 0) {
+                            buf.position(info.offset)
+                            buf.limit(info.offset + info.size)
+                            ByteArray(info.size).also { buf.get(it) }
+                        } else null
+                    } finally { codec.releaseOutputBuffer(idx, false) }
+                    // Release codec buffers before the UDP send, avoiding unnecessary backpressure.
+                    if (data != null) onEncodedData(data, isKey)
                     if ((info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) return
                 }
             }

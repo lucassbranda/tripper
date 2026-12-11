@@ -33,7 +33,11 @@ class DashSession(private val scope: CoroutineScope) {
     private val _state = MutableStateFlow(DashState.IDLE)
     val state = _state.asStateFlow()
 
-    private var socket: DashSocket? = null
+    @Volatile private var socket: DashSocket? = null
+    @Volatile var connectionGeneration = 0L
+        private set
+    @Volatile private var streamStartedAt = -1L
+    @Volatile private var lastDecodedAt = -1L
     private var auth: DashAuth? = null
     @Volatile private var authConfirmed = false
     @Volatile private var authRetries = 0
@@ -127,14 +131,25 @@ class DashSession(private val scope: CoroutineScope) {
 
     // ── Public API ────────────────────────────────────────────────────────
 
+    @Synchronized
     fun connect(ssid: String, network: android.net.Network? = null) {
         if (_state.value != DashState.IDLE && _state.value != DashState.ERROR) return
         DebugLog.i(TAG) { "connect() — ssid='$ssid' network=$network" }
-        sessionJob = scope.launch(Dispatchers.IO) { runSession(ssid, network) }
+        val old = sessionJob
+        old?.cancel()
+        val generation = ++connectionGeneration
+        _state.value = DashState.CONNECTING
+        sessionJob = scope.launch(Dispatchers.IO) {
+            old?.join()
+            ensureActive()
+            runSession(ssid, network, generation)
+        }
     }
 
+    @Synchronized
     fun startStreaming() {
         if (_state.value != DashState.READY) return
+        streamStartedAt = android.os.SystemClock.elapsedRealtime()
         _state.value = DashState.STREAMING
         // Projection heartbeat is always needed. Route-card/nav-info keepalives are
         // only for active navigation; idle wallpaper mode should stay chrome-free.
@@ -237,10 +252,13 @@ class DashSession(private val scope: CoroutineScope) {
         }
     }
 
-    fun disconnect() {
+    @Synchronized
+    fun disconnect(sendStop: Boolean = true) {
+        connectionGeneration++
+        streamStartedAt = -1L; lastDecodedAt = -1L
         // Cancel the session coroutine FIRST so it can't race past auth and flip state to
         // READY after we tear down (which would re-trigger streaming on a dead socket).
-        sessionJob?.cancel(); sessionJob = null
+        sessionJob?.cancel() // keep reference so a new session can join the old startup
         routeTransitionJob?.cancel(); routeTransitionJob = null
         routeOpening = false
         rxJob?.cancel(); projHbJob?.cancel(); routeCardJob?.cancel(); heartbeatJob?.cancel()
@@ -251,8 +269,10 @@ class DashSession(private val scope: CoroutineScope) {
         projectionPaused = false
         nativeDisplayMode = NativeDisplayMode.UNKNOWN
         socket?.let {
-            runCatching { it.send(DashCommands.projectionStop()) }
-            runCatching { it.send(DashCommands.projectionOff()) }
+            if (sendStop) {
+                runCatching { it.send(DashCommands.projectionStop()) }
+                runCatching { it.send(DashCommands.projectionOff()) }
+            }
             it.close()
         }
         socket = null
@@ -262,19 +282,20 @@ class DashSession(private val scope: CoroutineScope) {
 
     // ── Internal ──────────────────────────────────────────────────────────
 
-    private suspend fun runSession(ssid: String, network: android.net.Network? = null) {
+    private suspend fun runSession(ssid: String, network: android.net.Network?, generation: Long) {
         try {
-            _state.value = DashState.CONNECTING
-            val sock = try {
+            val sock = synchronized(this) {
+                if (generation != connectionGeneration) return
                 DashSocket(network).also { socket = it }
-            } catch (e: java.net.BindException) {
-                fail("Port ${DashSocket.RX_PORT}/${DashSocket.CTRL_PORT} in use (${e.message})")
-                return
             }
-
+            synchronized(this) {
+            if (generation != connectionGeneration || socket !== sock) return
             nativeOnly = false
             projectionPaused = false
             connectionDecodedStart = decodedFrames
+            lastDecodedAt = -1L; streamStartedAt = -1L
+            navChromeEnabled = destinationName != "OpenDash"
+            navActive = false
             routeOpening = false
             nativeDisplayMode = NativeDisplayMode.UNKNOWN
             auth = DashAuth(ssid)
@@ -287,6 +308,7 @@ class DashSession(private val scope: CoroutineScope) {
             launchStatusHeartbeat(sock)
 
             _state.value = DashState.AUTHENTICATING
+            }
             DebugLog.i(TAG) { "Sending initial burst…" }
             for (pkt in DashCommands.initialBurst(HOSTNAME)) {
                 sock.send(pkt)
@@ -298,18 +320,23 @@ class DashSession(private val scope: CoroutineScope) {
             while (!authConfirmed && System.currentTimeMillis() < deadline) delay(100)
 
             if (!authConfirmed) {
-                fail("Wi-Fi conectado, mas o painel não confirmou a autenticação (07 01 01). Reconecte com o aplicativo oficial fechado.")
+                fail("Wi-Fi conectado, mas o painel não confirmou a autenticação.", generation)
                 return
             }
             DebugLog.i(TAG) { "Authenticated ✓" }
 
             if (navChromeEnabled) enterNavMode(sock) else enterIdleProjectionMode(sock)
-            _state.value = DashState.READY
+            currentCoroutineContext().ensureActive()
+            synchronized(this) {
+                if (generation == connectionGeneration && socket === sock) _state.value = DashState.READY
+            }
             DebugLog.i(TAG) { "READY ✓" }
 
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             DebugLog.e(TAG, { "Session error" }, e)
-            fail("${e.javaClass.simpleName}: ${e.message}")
+            fail("${e.javaClass.simpleName}: ${e.message}", generation)
         }
     }
 
@@ -362,9 +389,10 @@ class DashSession(private val scope: CoroutineScope) {
                     // Link dropped (EBADF/ENETUNREACH) — end the loop cleanly instead of
                     // crashing the app; DashWifiManager handles reconnect.
                     DebugLog.w(TAG) { "RX loop stopped — socket error: ${e.message}" }
-                    onError?.invoke("Lost connection to dash")
+                    if (socket === sock) fail("Conexão com o painel perdida.", expectedSocket = sock)
                     break
                 } ?: continue
+                if (socket !== sock || !isActive) break
                 dispatchIncoming(pkt, sock)
             }
         }
@@ -405,6 +433,7 @@ class DashSession(private val scope: CoroutineScope) {
                 tlv.value.firstOrNull()?.toInt() == 0x55
             ) {
                 sock.send(DashCommands.frameDecodedIdr())
+                lastDecodedAt = android.os.SystemClock.elapsedRealtime()
                 decodedCount.incrementAndGet()
                 continue
             }
@@ -413,6 +442,7 @@ class DashSession(private val scope: CoroutineScope) {
                 tlv.value.firstOrNull()?.toInt() == 0x55
             ) {
                 sock.send(DashCommands.frameDecodedP())
+                lastDecodedAt = android.os.SystemClock.elapsedRealtime()
                 decodedCount.incrementAndGet()
                 continue
             }
@@ -446,7 +476,11 @@ class DashSession(private val scope: CoroutineScope) {
         heartbeatJob?.cancel()
         heartbeatJob = scope.launch(Dispatchers.IO) {
             var n = 0
-            while (isActive) {
+            while (isActive && socket === sock) {
+                if (_state.value == DashState.STREAMING && ReconnectPolicy.silentVideo(android.os.SystemClock.elapsedRealtime(), streamStartedAt, lastDecodedAt, routeOpening)) {
+                    fail("Painel sem confirmar vídeo; reiniciando a sessão.", expectedSocket = sock)
+                    break
+                }
                 runCatching { sock.send(DashCommands.heartbeat()) }
                 // Keep the dash clock correct — it only shows what the phone feeds it.
                 if (n++ % 30 == 0) runCatching { sock.send(DashCommands.timeSync()) }
@@ -523,10 +557,16 @@ class DashSession(private val scope: CoroutineScope) {
         }
     }
 
-    private fun fail(msg: String) {
+    @Synchronized
+    private fun fail(msg: String, generation: Long = connectionGeneration, expectedSocket: DashSocket? = null) {
+        if (generation != connectionGeneration || (expectedSocket != null && socket !== expectedSocket)) return
         DebugLog.e(TAG, { "ERROR — $msg" })
+        connectionGeneration++
+        streamStartedAt = -1L; lastDecodedAt = -1L
+        sessionJob?.cancel()
         routeTransitionJob?.cancel(); routeOpening = false
         rxJob?.cancel(); heartbeatJob?.cancel(); mediaInfoJob?.cancel()
+        projHbJob?.cancel(); routeCardJob?.cancel(); navInfoJob?.cancel()
         socket?.close(); socket = null
         _state.value = DashState.ERROR
         onError?.invoke(msg)
