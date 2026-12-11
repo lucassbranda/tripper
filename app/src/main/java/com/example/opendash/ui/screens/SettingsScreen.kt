@@ -132,13 +132,15 @@ fun SettingsScreen(
         }
         SectionLabel("Fluidez do mapa (FPS)")
         SettingsGroup(padding = 14.dp) {
-            Text("Perfil estável durante o movimento. Recomenda-se 8 FPS; altere com a moto parada e reconecte.", color = TextMid, fontSize = 13.sp)
+            Text("Teste com a moto parada. Selecione a fluidez, desconecte e reconecte para aplicar. 8 FPS preserva o perfil da V0.16.", color = TextMid, fontSize = 13.sp)
             val options = listOf(
                 4 to "Compatibilidade",
                 5 to "Referência oficial",
-                8 to "Econômico",
+                8 to "Estável (V0.16)",
+                12 to "Suave",
                 15 to "Equilibrado",
-                30 to "Fluido",
+                20 to "Alta fluidez",
+                30 to "Máximo experimental",
             )
             options.forEach { (fps, name) ->
                 Row(
@@ -149,7 +151,7 @@ fun SettingsScreen(
                         onClick = { dashViewModel.setMaxFps(fps) })
                     Column(Modifier.weight(1f)) {
                         Text("$name • até $fps FPS", color = TextHi, fontSize = 15.sp)
-                        if (fps > 4) Text("Requer teste na moto", color = TextMid, fontSize = 11.sp)
+                        Text("Intervalo alvo: ${1000 / fps} ms/quadro" + if (fps > 8) " • experimental" else "", color = TextMid, fontSize = 11.sp)
                     }
                 }
             }
@@ -160,7 +162,15 @@ fun SettingsScreen(
                 if (dash.activeFps != dash.requestedFps) Text("Desconecte e reconecte com a moto parada para aplicar a seleção.", color = Gold, fontSize = 12.sp)
             }
             dash.fpsNotice?.let { Text(it, color = Warn, fontSize = 12.sp) }
-            Text("Se houver travamentos, selecione 4 FPS e reconecte. O perfil de 5 FPS vem do APK oficial; sua compatibilidade com nossa projeção também precisa de teste.", color = TextMid, fontSize = 12.sp)
+            Text("Se houver instabilidade, volte a 8 FPS e reconecte. 20/30 FPS podem elevar consumo e ultrapassar a capacidade do painel.", color = TextMid, fontSize = 12.sp)
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text("Suavização adaptativa do GPS", color = TextHi, fontSize = 15.sp)
+                    Text("Experimental e independente do FPS. Ajusta a interpolação ao intervalo das posições; não altera o GPS real nem a rota.", color = TextMid, fontSize = 12.sp)
+                }
+                Switch(checked = dash.adaptiveMotion, onCheckedChange = { dashViewModel.setAdaptiveMotion(it) })
+            }
+            Text("Desativada: mantém a interpolação original da V0.16. Compare com ela antes de ativar.", color = TextMid, fontSize = 12.sp)
         }
         SectionLabel("Instruções de voz")
         SettingsGroup(padding = 14.dp) {

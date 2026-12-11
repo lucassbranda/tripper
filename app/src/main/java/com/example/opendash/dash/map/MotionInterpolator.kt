@@ -4,6 +4,16 @@ import kotlin.math.*
 
 /** Visual-only interpolation. Raw GNSS continues to drive route calculations. */
 class MotionInterpolator {
+    // Optional experiment; the original V0.16 behavior is the default.
+    var adaptiveMotion = false
+        set(value) {
+            if (field != value) {
+                field = value
+                previousFixMs = null
+                typicalFixSeconds = 1.0
+                predictionHorizon = 1.25
+            }
+        }
     data class Point(val lat: Double, val lng: Double)
     private var origin: Point? = null
     private var anchorMs = 0L
@@ -12,12 +22,16 @@ class MotionInterpolator {
     private var correctionNorth = 0.0
     private var correctionEast = 0.0
     private var initialAge = 0.0
+    private var previousFixMs: Long? = null
+    private var typicalFixSeconds = 1.0
+    private var predictionHorizon = 1.25
     private val metersPerDegree = 111_195.0
 
     fun reset() {
         origin = null
         correctionNorth = 0.0; correctionEast = 0.0
         eastMps = 0.0; northMps = 0.0
+        previousFixMs = null; typicalFixSeconds = 1.0; predictionHorizon = 1.25
     }
 
     fun accept(lat: Double, lng: Double, speed: Double, bearing: Double?,
@@ -46,6 +60,22 @@ class MotionInterpolator {
         } else {
             eastMps = 0.0; northMps = 0.0
         }
+        // Adapt only the visual prediction to real, recent and accurate GNSS fixes.
+        val fixMs = nowMs - ageMs.coerceAtLeast(0L)
+        val intervalMs = previousFixMs?.let { fixMs - it }
+        if (adaptiveMotion && accuracy <= 25.0 && ageMs in 0L..750L) {
+            if (intervalMs != null && intervalMs in 500L..1800L) {
+                typicalFixSeconds += (intervalMs / 1000.0 - typicalFixSeconds) * 0.5
+            } else if (intervalMs != null && intervalMs > 1800L) {
+                typicalFixSeconds = 1.0
+            }
+            previousFixMs = fixMs
+            predictionHorizon = (typicalFixSeconds + 0.25).coerceIn(1.25,1.6)
+        } else {
+            previousFixMs = null
+            predictionHorizon = 1.25
+        }
+        if (usableSpeed <= 0.0) predictionHorizon = 1.25
         anchorMs = nowMs
         initialAge = ageMs.coerceIn(0L,1250L)/1000.0
         val estimatedLat = chosen.lat + northMps*initialAge/metersPerDegree
@@ -61,8 +91,9 @@ class MotionInterpolator {
     fun position(nowMs: Long): Point? {
         val p = origin ?: return null
         val elapsed = (nowMs-anchorMs).coerceAtLeast(0L)/1000.0
-        val prediction = (initialAge+elapsed).coerceAtMost(1.25)
-        val t = (elapsed/0.85).coerceIn(0.0,1.0)
+        val prediction = (initialAge+elapsed).coerceAtMost(predictionHorizon)
+        val settleSeconds = if (adaptiveMotion && predictionHorizon > 1.25) (typicalFixSeconds*0.70).coerceIn(0.65,0.95) else 0.85
+        val t = (elapsed/settleSeconds).coerceIn(0.0,1.0)
         val remaining = 1.0 - t*t*(3.0-2.0*t)
         val lonScale = metersPerDegree * cos(Math.toRadians(p.lat)).coerceAtLeast(0.01)
         return Point(p.lat + (northMps*prediction+correctionNorth*remaining)/metersPerDegree,

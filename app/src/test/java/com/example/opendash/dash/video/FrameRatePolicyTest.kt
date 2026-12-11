@@ -16,6 +16,13 @@ class FrameRatePolicyTest {
         assertEquals(4, FrameRatePolicy.target(FrameRateMode.COMPATIBILITY, true, "Warm"))
         assertEquals(2, FrameRatePolicy.target(FrameRateMode.FLUID, false, "Throttling"))
     }
+    @Test fun intermediateProfiles() {
+        assertEquals(FrameRateMode.SMOOTH, FrameRateMode.fromFps(12))
+        assertEquals(FrameRateMode.HIGH, FrameRateMode.fromFps(20))
+        assertEquals(FrameRateMode.ECO, FrameRatePolicy.lower(FrameRateMode.SMOOTH))
+        assertEquals(FrameRateMode.SMOOTH, FrameRatePolicy.lower(FrameRateMode.BALANCED))
+        assertEquals(8, FrameRatePolicy.target(FrameRateMode.HIGH, true, "Warm"))
+    }
     @Test fun unsupportedPreferenceUsesCompatibility() {
         assertEquals(FrameRateMode.COMPATIBILITY, FrameRateMode.fromFps(999))
         assertEquals(FrameRateMode.BALANCED, FrameRateMode.fromFps(15))

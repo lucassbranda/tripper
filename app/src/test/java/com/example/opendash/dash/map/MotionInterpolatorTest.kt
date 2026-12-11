@@ -18,6 +18,21 @@ class MotionInterpolatorTest {
         m.accept(0.0,0.0,10.0,90.0,5.0,1000,0)
         assertEquals(m.position(2250),m.position(6000))
     }
+    @Test fun adaptiveBridgesSlowFixesButStopsPrediction() {
+        val m = MotionInterpolator()
+        m.adaptiveMotion = true
+        m.accept(0.0,0.0,10.0,90.0,5.0,1000,0)
+        m.accept(0.0,0.000126,10.0,90.0,5.0,2400,0)
+        assertTrue(m.position(3800)!!.lng > m.position(3650)!!.lng)
+        assertEquals(m.position(4000),m.position(9000))
+    }
+    @Test fun originalHorizonRemainsAvailable() {
+        val m = MotionInterpolator()
+        m.adaptiveMotion = false
+        m.accept(0.0,0.0,10.0,90.0,5.0,1000,0)
+        m.accept(0.0,0.000126,10.0,90.0,5.0,2400,0)
+        assertEquals(m.position(3650),m.position(8000))
+    }
     @Test fun stationaryNoiseDoesNotMoveMap() {
         val m = MotionInterpolator()
         m.accept(0.0,0.0,0.0,null,5.0,1000,0)

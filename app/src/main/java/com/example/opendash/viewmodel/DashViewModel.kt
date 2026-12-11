@@ -57,6 +57,7 @@ data class DashUiState(
     val reducedMap: Boolean = false,
     val gpsAgeMs: Long? = null,
     val requestedFps: Int = 4,
+    val adaptiveMotion: Boolean = false,
     val activeFps: Int = 0,
     val targetFps: Int = 0,
     val fpsNotice: String? = null,
@@ -106,6 +107,7 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
     private val fpsPreferences = app.getSharedPreferences("navigation_performance", android.content.Context.MODE_PRIVATE)
     @Volatile private var selectedMode = FrameRateMode.fromFps(fpsPreferences.getInt("stable_max_fps", 8))
     private val _ui = MutableStateFlow(DashUiState(requestedFps = selectedMode.maxFps,
+        adaptiveMotion = fpsPreferences.getBoolean("adaptive_motion", false),
         nativeModeEnabled = false, nativeOnly = false, reducedMap = fpsPreferences.getBoolean("reduced_map", false)))
     val ui = _ui.asStateFlow()
 
@@ -712,6 +714,11 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
         _ui.update { it.copy(reducedMap = enabled) }
     }
 
+    fun setAdaptiveMotion(enabled: Boolean) {
+        fpsPreferences.edit().putBoolean("adaptive_motion", enabled).apply()
+        _ui.update { it.copy(adaptiveMotion = enabled) }
+    }
+
     fun setMaxFps(fps: Int) {
         selectedMode = FrameRateMode.fromFps(fps)
         fpsPreferences.edit().putInt("stable_max_fps", selectedMode.maxFps).apply()
@@ -967,6 +974,7 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
 
         // ── Predictive, framerate-independent camera (CarPlay-smooth) ──
         // Interpolate only the visible map; routing above always uses raw fixes.
+        motion.adaptiveMotion = _ui.value.adaptiveMotion
         if (loc != null && loc.elapsedRealtimeNanos != lastFixTime) {
             lastFixTime = loc.elapsedRealtimeNanos
             motion.accept(loc.latitude, loc.longitude,

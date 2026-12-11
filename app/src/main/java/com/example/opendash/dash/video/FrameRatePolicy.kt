@@ -5,7 +5,9 @@ enum class FrameRateMode(val maxFps: Int, val bitrate: Int) {
     COMPATIBILITY(4, 200_000),
     OFFICIAL_REFERENCE(5, 204_800),
     ECO(8, 320_000),
+    SMOOTH(12, 400_000),
     BALANCED(15, 500_000),
+    HIGH(20, 600_000),
     FLUID(30, 800_000);
 
     companion object {
