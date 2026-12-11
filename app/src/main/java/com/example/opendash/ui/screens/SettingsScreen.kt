@@ -129,6 +129,17 @@ fun SettingsScreen(
             Text(if (dash.headingUp) "Orientação: sentido da viagem" else "Orientação: norte para cima", color = TextHi)
             OpenDashBtn("Alterar orientação", onClick = { dashViewModel.toggleHeadingUp() }, variant = BtnVariant.Secondary, modifier = Modifier.fillMaxWidth())
             Text("Mapa contínuo, inclusive sem rota. A transmissão funciona com a tela do celular desligada.", color = TextMid, fontSize = 13.sp)
+            var zoomDraft by remember(dash.initialZoom) { mutableStateOf(dash.initialZoom.toFloat()) }
+            Text("Zoom inicial: ${zoomDraft.toInt()}", color=TextHi, fontSize=15.sp)
+            Slider(value=zoomDraft, onValueChange={zoomDraft=it},
+                onValueChangeFinished={dashViewModel.setInitialZoom(zoomDraft.toInt())},
+                valueRange=11f..20f,steps=8)
+            Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.SpaceBetween) {
+                Text("Mais área",color=TextMid,fontSize=12.sp)
+                Text("Mais detalhes",color=TextMid,fontSize=12.sp)
+            }
+            Text("Zoom atual: ${dash.mapZoom}. O ajuste inicial é salvo e aplicado ao mapa. O joystick continua funcionando manualmente.",color=TextMid,fontSize=12.sp)
+            Text("Mapas em cache ajudam em falhas temporárias de internet. Não há download de regiões nem cálculo de rotas offline.",color=TextMid,fontSize=12.sp)
         }
         SectionLabel("Fluidez do mapa (FPS)")
         SettingsGroup(padding = 14.dp) {

@@ -77,6 +77,7 @@ data class DashUiState(
     val disconnectCount: Int = 0,
     val lastAckAgeMs: Long? = null,
     val mapZoom: Int = 18,
+    val initialZoom: Int = 18,
     val remainingKm: Double? = null,
     val etaMinutes: Int? = null,
     val maneuver: String? = null,
@@ -108,7 +109,9 @@ data class DashUiState(
 class DashViewModel(app: Application) : AndroidViewModel(app) {
     private val fpsPreferences = app.getSharedPreferences("navigation_performance", android.content.Context.MODE_PRIVATE)
     @Volatile private var selectedMode = FrameRateMode.fromFps(fpsPreferences.getInt("stable_max_fps", 8))
+    private val initialZoomPreference = fpsPreferences.getInt("initial_map_zoom",18).coerceIn(11,20)
     private val _ui = MutableStateFlow(DashUiState(requestedFps = selectedMode.maxFps,
+        initialZoom = initialZoomPreference, mapZoom = initialZoomPreference,
         adaptiveMotion = fpsPreferences.getBoolean("adaptive_motion", false),
         idleSeconds = fpsPreferences.getInt("idle_seconds",4).coerceIn(0,120),
         nativeModeEnabled = false, nativeOnly = false, reducedMap = fpsPreferences.getBoolean("reduced_map", false)))
@@ -145,7 +148,7 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
     @Volatile private var route: Route? = null
     @Volatile private var panX = 0f
     @Volatile private var panY = 0f
-    @Volatile private var zoom = 18          // nav-level zoom on the dash (street-level default)
+    @Volatile private var zoom = initialZoomPreference          // nav-level zoom on the dash (street-level default)
     @Volatile private var headingUp = true
     @Volatile private var followMode = true
     @Volatile private var lastManualPanAt = 0L
@@ -695,15 +698,26 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
 
     fun zoomIn() = changeZoom(1)
     fun zoomOut() = changeZoom(-1)
-    private fun changeZoom(delta: Int) {
-        val previous = zoom
-        val next = (previous + delta).coerceIn(11, 20)
-        if (next == previous) return
-        val factor = if (next > previous) 2f else 0.5f
+    private fun changeZoom(delta: Int) = synchronized(navigationLock) {
+        applyZoomLocked(zoom+delta)
+    }
+
+    fun setInitialZoom(value: Int) = synchronized(navigationLock) {
+        val next=value.coerceIn(11,20)
+        fpsPreferences.edit().putInt("initial_map_zoom",next).apply()
+        _ui.update { it.copy(initialZoom=next) }
+        applyZoomLocked(next)
+    }
+
+    private fun applyZoomLocked(value: Int) {
+        val previous=zoom
+        val next=value.coerceIn(11,20)
+        if (next==previous) return
+        val factor=Math.pow(2.0,(next-previous).toDouble()).toFloat()
         panX *= factor; panY *= factor
-        zoom = next
-        interactionUntil = android.os.SystemClock.elapsedRealtime() + 2_000L
-        _ui.update { it.copy(mapZoom = next) }
+        zoom=next
+        interactionUntil=android.os.SystemClock.elapsedRealtime()+2_000L
+        _ui.update { it.copy(mapZoom=next) }
     }
     fun panBy(dx: Float, dy: Float) = manualPan(dx, dy)
     fun recenter() {

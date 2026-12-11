@@ -20,21 +20,16 @@ import java.util.concurrent.ConcurrentHashMap
 /**
  * OSM raster tile provider with memory + disk cache.
  *
- * Tiles are darkened ONCE at load (invert + desaturate + dim) and the dark bitmap
- * is cached, so the render loop never re-runs the colour matrix per frame — a key
- * power win at 4 fps.
- *
- * While riding, the process is bound to the Tripper's WiFi (no internet), so tiles
- * must come from cache — [prefetch]/[prefetchRoute] populate it while internet is
- * still reachable. Cache misses fetch through whichever network has connectivity
- * (cellular when bound to the dash WiFi), rate-limited to avoid hot loops.
+ * Native-color raster bitmaps are cached. Only the active viewport requests tiles.
+ * Cache misses use the available internet connection, separate from the dash Wi-Fi.
+ * No regional download or proactive prefetch from the public OSM servers.
  */
 class TileProvider(context: Context, private val scope: CoroutineScope) {
     companion object {
         private const val TAG = "TileProvider"
         // Standard public OSM raster tiles: interactive personal use only.
         private const val URL_TEMPLATE = "https://tile.openstreetmap.org/%d/%d/%d.png"
-        private const val USER_AGENT = "HimalayanConnect450/0.12 (+https://github.com/lucassbranda/tripper)"
+        private const val USER_AGENT = "HimalayanConnect450/0.19 (+https://github.com/lucassbranda/tripper)"
         private const val DEFAULT_CACHE_MS = 7L * 24 * 60 * 60 * 1000
         private const val MIN_FETCH_GAP_MS = 60L // be gentle on OSM + the radio
     }
@@ -42,7 +37,20 @@ class TileProvider(context: Context, private val scope: CoroutineScope) {
     private val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
     // Cache dir per tile source so a source switch doesn't serve stale tiles.
     private val diskDir = File(context.cacheDir, "tiles_osm_v1").apply { mkdirs() }
-    private val memory = LruCache<String, Bitmap>(120)
+    // LRU byte budget: keep recently viewed zoom levels, without an unbounded bitmap cache.
+    // 16–48 MiB according to the available process heap (original 120 tiles ≈ 30 MiB).
+    private val cacheBudget = (Runtime.getRuntime().maxMemory()/8L).coerceIn(16L*1024*1024,48L*1024*1024).toInt()
+    private val memory = object : LruCache<String, Bitmap>(cacheBudget) {
+        override fun sizeOf(key: String, value: Bitmap): Int = value.allocationByteCount
+    }
+    @Volatile private var wantedKeys: Set<String>? = null
+
+    /** Only visible viewport candidates; never fetches anything itself. */
+    fun updateViewport(z: Int, candidates: List<TileCoord>) {
+        wantedKeys = candidates.mapTo(HashSet()) { TileGeometry.requestKey(z,it.x,it.y) }
+    }
+
+    fun clearViewport() { wantedKeys = emptySet() }
     private val inflight = ConcurrentHashMap.newKeySet<String>()
     private val tileVersion = java.util.concurrent.atomic.AtomicLong()
     val revision: Long get() = tileVersion.get()
@@ -56,7 +64,7 @@ class TileProvider(context: Context, private val scope: CoroutineScope) {
         val max = 1 shl z
         if (y < 0 || y >= max) return null
         val xw = ((x % max) + max) % max
-        val key = "$z/$xw/$y"
+        val key = TileGeometry.key(z,xw,y)
 
         memory.get(key)?.let { return it }
 
@@ -68,6 +76,9 @@ class TileProvider(context: Context, private val scope: CoroutineScope) {
                     // Standard map tiles (Google-Maps-like look). No per-tile filter — also the cheapest path.
                     permits.acquire()
                     try {
+                        // A prior zoom may have queued work. Do not let obsolete requests
+                        // consume the three live viewport download slots.
+                        if (wantedKeys?.contains(key) == false) return@launch
                         val raw = loadDisk(key) ?: fetch(z, xw, y, key) ?: loadDisk(key, allowStale = true)
                         if (raw != null) {
                             memory.put(key, raw); retryAfter.remove(key); tileVersion.incrementAndGet()
@@ -89,7 +100,7 @@ class TileProvider(context: Context, private val scope: CoroutineScope) {
         val max = 1 shl z
         if (y !in 0 until max) return null
         val xw = ((x % max) + max) % max
-        return memory.get("$z/$xw/$y")
+        return memory.get(TileGeometry.key(z,xw,y))
     }
 
     // Foreground viewport requests always win. Route-wide bulk downloads were

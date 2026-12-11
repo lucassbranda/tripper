@@ -85,6 +85,9 @@ class MapRenderer(private val tiles: TileProvider) {
     // Reused across frames
     private val routePath = Path()
     private val parentSrc = Rect()
+    private val childDst = RectF()
+    private var tileRange: TileRange? = null
+    private var orderedTiles: List<TileCoord> = emptyList()
     private var cachedRoute: List<GeoPoint>? = null
     private var cachedZoom = -1
     private var routeAnchorX = 0.0
@@ -96,6 +99,41 @@ class MapRenderer(private val tiles: TileProvider) {
     private val tiltMatrix = Matrix()
     private val tiltSrc = FloatArray(8)
     private val tiltDst = FloatArray(8)
+
+    /** Reproject georeferenced cached tiles, never a screenshot with stale positions.
+     * Parent covers zoom-in; children cover zoom-out, with parent behind partial coverage.
+     * Look only in RAM; no new network requests or bitmap creation for the fallback. */
+    private fun drawCachedFallback(canvas: Canvas, z: Int, x: Int, y: Int) {
+        for (delta in 1..minOf(3,z)) {
+            val scale=1 shl delta
+            val parent=tiles.cached(z-delta,Math.floorDiv(x,scale),Math.floorDiv(y,scale)) ?: continue
+            val px=Math.floorMod(x,scale); val py=Math.floorMod(y,scale)
+            parentSrc.set(px*parent.width/scale,py*parent.height/scale,
+                (px+1)*parent.width/scale,(py+1)*parent.height/scale)
+            canvas.drawBitmap(parent,parentSrc,tmpRect,tilePaint)
+            break
+        }
+        if (z>=19) return
+        val half=tmpRect.width()/2f
+        for (dy in 0..1) for (dx in 0..1) {
+            val child=TileGeometry.child(x,y,dx,dy,1)
+            val l=tmpRect.left+dx*half; val t=tmpRect.top+dy*half
+            val bmp=tiles.cached(z+1,child.x,child.y)
+            if (bmp!=null) {
+                childDst.set(l,t,l+half,t+half)
+                canvas.drawBitmap(bmp,null,childDst,tilePaint)
+            } else if (z<18) {
+                val quarter=half/2f
+                for (gy in 0..1) for (gx in 0..1) {
+                    val grand=TileGeometry.child(child.x,child.y,gx,gy,1)
+                    val cached=tiles.cached(z+2,grand.x,grand.y) ?: continue
+                    val gl=l+gx*quarter; val gt=t+gy*quarter
+                    childDst.set(gl,gt,gl+quarter,gt+quarter)
+                    canvas.drawBitmap(cached,null,childDst,tilePaint)
+                }
+            }
+        }
+    }
 
     fun draw(canvas: Canvas, f: Frame) {
         val w = canvas.width
@@ -144,29 +182,29 @@ class MapRenderer(private val tiles: TileProvider) {
 
         // ── Tiles (padded when rotating so corners are covered) ──
         val pad = if (rotate) (maxOf(w, h) * 0.45).toInt() else 0
-        val txMin = Math.floorDiv((left - pad).toInt(), ts)
-        val tyMin = Math.floorDiv((top - pad).toInt(), ts)
-        val txMax = Math.floorDiv((left + w + pad).toInt(), ts)
-        val tyMax = Math.floorDiv((top + h + pad).toInt(), ts)
-        for (tx in txMin..txMax) for (ty in tyMin..tyMax) {
-            val bmp = tiles.get(f.zoom, tx, ty)
+        val range = TileRange(f.zoom,
+            kotlin.math.floor((left-pad)/ts).toInt(), kotlin.math.floor((top-pad)/ts).toInt(),
+            kotlin.math.floor((left+w+pad)/ts).toInt(), kotlin.math.floor((top+h+pad)/ts).toInt(),
+            kotlin.math.floor(cx/ts).toInt(), kotlin.math.floor(cy/ts).toInt())
+        if (range != tileRange) {
+            tileRange = range
+            orderedTiles = range.ordered()
+            tiles.updateViewport(f.zoom,orderedTiles)
+        }
+        for (tile in orderedTiles) {
+            val tx=tile.x; val ty=tile.y
             val dstL = (tx * ts - left).toFloat()
             val dstT = (ty * ts - top).toFloat()
             tmpRect.set(dstL, dstT, dstL + ts, dstT + ts)
+            // Conservative clip test after rotation/transformation. No request for
+            // rectangles wholly outside the actual canvas clip.
+            @Suppress("DEPRECATION")
+            if (canvas.quickReject(tmpRect, Canvas.EdgeType.AA)) continue
+            val bmp = tiles.get(f.zoom, tx, ty)
             if (bmp != null) {
                 canvas.drawBitmap(bmp, null, tmpRect, tilePaint)
             } else {
-                // A cached parent remains visible until the new zoom tiles arrive.
-                for (delta in 1..minOf(3, f.zoom)) {
-                    val scale = 1 shl delta
-                    val parent = tiles.cached(f.zoom-delta, Math.floorDiv(tx, scale), Math.floorDiv(ty, scale)) ?: continue
-                    val px = Math.floorMod(tx, scale)
-                    val py = Math.floorMod(ty, scale)
-                    parentSrc.set(px * parent.width / scale, py * parent.height / scale,
-                        (px+1) * parent.width / scale, (py+1) * parent.height / scale)
-                    canvas.drawBitmap(parent, parentSrc, tmpRect, tilePaint)
-                    break
-                }
+                drawCachedFallback(canvas,f.zoom,tx,ty)
             }
         }
 
