@@ -9,9 +9,7 @@ object ReconnectPolicy {
         3 -> 12000L
         else -> 30000L
     }
-    fun silentVideo(now: Long, started: Long, lastDecoded: Long, openingRoute: Boolean): Boolean {
-        if (started < 0L || openingRoute) return false
-        return if (lastDecoded < started) now - started >= 20_000L
-        else now - lastDecoded >= 12_000L
-    }
+    /** ACK age is telemetry only. Never use it to disconnect an authenticated session. */
+    fun confirmationAge(now: Long, lastDecoded: Long): Long? =
+        if (lastDecoded < 0L) null else (now-lastDecoded).coerceAtLeast(0L)
 }

@@ -36,8 +36,8 @@ class DashSession(private val scope: CoroutineScope) {
     @Volatile private var socket: DashSocket? = null
     @Volatile var connectionGeneration = 0L
         private set
-    @Volatile private var streamStartedAt = -1L
     @Volatile private var lastDecodedAt = -1L
+    val lastFrameConfirmationMs: Long get() = lastDecodedAt
     private var auth: DashAuth? = null
     @Volatile private var authConfirmed = false
     @Volatile private var authRetries = 0
@@ -149,7 +149,6 @@ class DashSession(private val scope: CoroutineScope) {
     @Synchronized
     fun startStreaming() {
         if (_state.value != DashState.READY) return
-        streamStartedAt = android.os.SystemClock.elapsedRealtime()
         _state.value = DashState.STREAMING
         // Projection heartbeat is always needed. Route-card/nav-info keepalives are
         // only for active navigation; idle wallpaper mode should stay chrome-free.
@@ -255,7 +254,7 @@ class DashSession(private val scope: CoroutineScope) {
     @Synchronized
     fun disconnect(sendStop: Boolean = true) {
         connectionGeneration++
-        streamStartedAt = -1L; lastDecodedAt = -1L
+        lastDecodedAt = -1L
         // Cancel the session coroutine FIRST so it can't race past auth and flip state to
         // READY after we tear down (which would re-trigger streaming on a dead socket).
         sessionJob?.cancel() // keep reference so a new session can join the old startup
@@ -293,7 +292,7 @@ class DashSession(private val scope: CoroutineScope) {
             nativeOnly = false
             projectionPaused = false
             connectionDecodedStart = decodedFrames
-            lastDecodedAt = -1L; streamStartedAt = -1L
+            lastDecodedAt = -1L
             navChromeEnabled = destinationName != "OpenDash"
             navActive = false
             routeOpening = false
@@ -477,10 +476,7 @@ class DashSession(private val scope: CoroutineScope) {
         heartbeatJob = scope.launch(Dispatchers.IO) {
             var n = 0
             while (isActive && socket === sock) {
-                if (_state.value == DashState.STREAMING && ReconnectPolicy.silentVideo(android.os.SystemClock.elapsedRealtime(), streamStartedAt, lastDecodedAt, routeOpening)) {
-                    fail("Painel sem confirmar vídeo; reiniciando a sessão.", expectedSocket = sock)
-                    break
-                }
+                // Frame ACKs are diagnostic only; absence of ACKs does not prove loss of link.
                 runCatching { sock.send(DashCommands.heartbeat()) }
                 // Keep the dash clock correct — it only shows what the phone feeds it.
                 if (n++ % 30 == 0) runCatching { sock.send(DashCommands.timeSync()) }
@@ -562,7 +558,7 @@ class DashSession(private val scope: CoroutineScope) {
         if (generation != connectionGeneration || (expectedSocket != null && socket !== expectedSocket)) return
         DebugLog.e(TAG, { "ERROR — $msg" })
         connectionGeneration++
-        streamStartedAt = -1L; lastDecodedAt = -1L
+        lastDecodedAt = -1L
         sessionJob?.cancel()
         routeTransitionJob?.cancel(); routeOpening = false
         rxJob?.cancel(); heartbeatJob?.cancel(); mediaInfoJob?.cancel()

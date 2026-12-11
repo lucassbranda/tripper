@@ -178,10 +178,12 @@ class DashWifiManager(
                 when {
                     resolved.isNotBlank() && resolved != WifiManagerUnknownSsid -> {
                         // Android 13+: SSID already readable — transition to CONNECTED now.
+                        resolvedSsid = resolved
                         if (resolved != pendingSsid) onSsidResolved?.invoke(resolved)
                         _state.value = WifiState(status = WifiConnStatus.CONNECTED, ssid = resolved)
                     }
                     !pendingPrefix -> {
+                        resolvedSsid = pendingSsid
                         // Exact-match connect: the SSID is already known by definition.
                         _state.value = WifiState(status = WifiConnStatus.CONNECTED, ssid = pendingSsid)
                     }
@@ -220,6 +222,8 @@ class DashWifiManager(
                     return
                 }
                 if (ssid == resolvedSsid) return
+                if (!pendingPrefix && ssid != pendingSsid) return
+                if (pendingPrefix && !ssid.startsWith(pendingSsid)) return
                 resolvedSsid = ssid
                 this@DashWifiManager.network = network
                 DebugLog.i(TAG) { "Resolved dash SSID via capabilities: '$ssid'" }

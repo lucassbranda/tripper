@@ -70,6 +70,9 @@ data class DashUiState(
     val wifiPassword: String = "12345678",  // RE Tripper factory passphrase; rider-overridable
     val destinationName: String? = null,
     val errorMessage: String? = null,
+    val lastDisconnectReason: String? = null,
+    val disconnectCount: Int = 0,
+    val lastAckAgeMs: Long? = null,
     val mapZoom: Int = 18,
     val remainingKm: Double? = null,
     val etaMinutes: Int? = null,
@@ -246,7 +249,7 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
             streamJob?.cancel()
             session.disconnect(sendStop = false)
             location.stop()
-            _ui.update { it.copy(errorMessage = "Moto desligada ou link perdido. Reconexão automática.", activeFps = 0, targetFps = 0, effectiveFps = 0f, decodedFps = 0f) }
+            _ui.update { it.copy(errorMessage = "Moto desligada ou link perdido. Reconexão automática.", lastDisconnectReason = "Android informou perda do Wi-Fi", disconnectCount = it.disconnectCount + 1, lastAckAgeMs = null, activeFps = 0, targetFps = 0, effectiveFps = 0f, decodedFps = 0f) }
         }
 
         viewModelScope.launch {
@@ -286,7 +289,7 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
         }
 
         session.onError = { msg ->
-            _ui.update { it.copy(errorMessage = msg) }
+            _ui.update { it.copy(errorMessage = msg, lastDisconnectReason = msg, disconnectCount = it.disconnectCount + 1, lastAckAgeMs = null) }
         }
         // Native instrument data and mode selection remain under dash control.
         session.onButton = { btn ->
@@ -329,7 +332,7 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
         userWantsConnection = true
         reconnectAttempt = 0; everStreamed = false
         session.respectNativeMode = false
-        _ui.update { it.copy(nativeOnly = false, errorMessage = null) }
+        _ui.update { it.copy(nativeOnly = false, errorMessage = null, lastDisconnectReason = null, disconnectCount = 0, lastAckAgeMs = null) }
         DashKeepAliveService.start(getApplication())
         location.start()
         startRecording()
@@ -759,8 +762,6 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
                 var lastRecovery = 0L
                 var failures = 0
                 var lastReduced = _ui.value.reducedMap
-                var lastEncodedAt = android.os.SystemClock.elapsedRealtime()
-                var lastObservedCount = 0
                 while (isActive && session.state.value == DashState.STREAMING && session.connectionGeneration == generation) {
                     val start = android.os.SystemClock.elapsedRealtime()
                     try {
@@ -793,14 +794,6 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
                         }
                     }
                     val now = android.os.SystemClock.elapsedRealtime()
-                    val outputCount = encodedFrames.get()
-                    if (outputCount != lastObservedCount) { lastObservedCount = outputCount; lastEncodedAt = now }
-                    if (now-lastEncodedAt > 5000L && now-lastRecovery > 15000L) {
-                        // Local encoder stalled: rebuild without restarting Wi-Fi/auth.
-                        enc?.release(); enc = null
-                        enc = prepare(activeMode)
-                        lastEncodedAt = now; lastRecovery = now
-                    }
                     val work = (now-start).coerceAtLeast(0L)
                     workTotal += work; workCount++; worstWork = maxOf(worstWork, work)
                     if (now - fpsAt >= 2000L) {
@@ -836,7 +829,7 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
                         }
                         _ui.update { it.copy(effectiveFps = fps, decodedFps = confirmed, frameCount = count,
                             frameWorkMs = workTotal.toFloat()/workCount.coerceAtLeast(1), worstFrameMs = worstWork,
-                            nativeDisplayMode = modeLabel, projectionPaused = false) }
+                            nativeDisplayMode = modeLabel, projectionPaused = false, lastAckAgeMs = com.example.opendash.dash.ReconnectPolicy.confirmationAge(now,session.lastFrameConfirmationMs)) }
                         fpsAt = now; fpsCount = count; decodedAt = decoded
                         workTotal = 0; workCount = 0; worstWork = 0L
                     }
@@ -849,7 +842,7 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
             } catch (e: Exception) {
                 DebugLog.e("DashViewModel", { "Falha de vídeo" }, e)
                 if (session.connectionGeneration == generation) {
-                    _ui.update { it.copy(errorMessage = "Falha no vídeo. Reconectando automaticamente.") }
+                    _ui.update { it.copy(errorMessage = "Falha no codificador. Reconectando.", lastDisconnectReason = "Falha no codificador: ${e.javaClass.simpleName}", disconnectCount = it.disconnectCount + 1) }
                     session.disconnect(sendStop = false)
                 }
             } finally {

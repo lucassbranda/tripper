@@ -149,13 +149,10 @@ class MapRenderer(private val tiles: TileProvider) {
         val txMax = Math.floorDiv((left + w + pad).toInt(), ts)
         val tyMax = Math.floorDiv((top + h + pad).toInt(), ts)
         for (tx in txMin..txMax) for (ty in tyMin..tyMax) {
+            val bmp = tiles.get(f.zoom, tx, ty)
             val dstL = (tx * ts - left).toFloat()
             val dstT = (ty * ts - top).toFloat()
             tmpRect.set(dstL, dstT, dstL + ts, dstT + ts)
-            // Skip padded tiles outside the transformed viewport, even during rotation.
-            @Suppress("DEPRECATION")
-            if (canvas.quickReject(tmpRect, Canvas.EdgeType.AA)) continue
-            val bmp = tiles.get(f.zoom, tx, ty)
             if (bmp != null) {
                 canvas.drawBitmap(bmp, null, tmpRect, tilePaint)
             } else {
