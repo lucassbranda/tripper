@@ -42,6 +42,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.distinctUntilChanged
 
 enum class ConnStage { OFFLINE, WIFI, AUTH, STREAMING, ERROR }
 enum class GpsStatus { GOOD, WEAK, LOST }
@@ -57,6 +58,7 @@ data class DashUiState(
     val reducedMap: Boolean = false,
     val gpsAgeMs: Long? = null,
     val requestedFps: Int = 4,
+    val idleSeconds: Int = 4,
     val adaptiveMotion: Boolean = false,
     val activeFps: Int = 0,
     val targetFps: Int = 0,
@@ -108,8 +110,11 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
     @Volatile private var selectedMode = FrameRateMode.fromFps(fpsPreferences.getInt("stable_max_fps", 8))
     private val _ui = MutableStateFlow(DashUiState(requestedFps = selectedMode.maxFps,
         adaptiveMotion = fpsPreferences.getBoolean("adaptive_motion", false),
+        idleSeconds = fpsPreferences.getInt("idle_seconds",4).coerceIn(0,120),
         nativeModeEnabled = false, nativeOnly = false, reducedMap = fpsPreferences.getBoolean("reduced_map", false)))
     val ui = _ui.asStateFlow()
+    private val batteryMonitor = com.example.opendash.dash.power.BatteryTrialMonitor(app,viewModelScope)
+    val batteryTrials = batteryMonitor.state
 
     private val session     = DashSession(viewModelScope)
     private val wifiManager = DashWifiManager(app, viewModelScope)
@@ -243,6 +248,16 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
         // exact SSID. Do not persist it until the rider confirms the pairing.
         wifiManager.onSsidResolved = { learned ->
             requestPairingConfirmation(learned)
+        }
+
+        // Independent, low-frequency battery tracking. Profile changes close the previous sample.
+        viewModelScope.launch {
+            combine(session.state, _ui) { state, ui ->
+                if (state == DashState.STREAMING && ui.activeFps > 0)
+                    com.example.opendash.dash.power.TrialProfile(ui.activeFps,ui.idleSeconds,ui.adaptiveMotion) else null
+            }.distinctUntilChanged().collect { profile ->
+                if (profile == null) batteryMonitor.finish() else batteryMonitor.begin(profile)
+            }
         }
 
         // Network callbacks arrive on main; invalidate the old UDP/auth/video session
@@ -714,6 +729,15 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
         _ui.update { it.copy(reducedMap = enabled) }
     }
 
+    fun setIdleSeconds(seconds: Int) {
+        val value=seconds.coerceIn(0,120)
+        fpsPreferences.edit().putInt("idle_seconds",value).apply()
+        _ui.update { it.copy(idleSeconds=value) }
+    }
+
+    fun resetBatteryTrial() = batteryMonitor.resetCurrent()
+    fun clearBatteryHistory() = batteryMonitor.clearHistory()
+
     fun setAdaptiveMotion(enabled: Boolean) {
         fpsPreferences.edit().putBoolean("adaptive_motion", enabled).apply()
         _ui.update { it.copy(adaptiveMotion = enabled) }
@@ -840,7 +864,7 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
                         fpsAt = now; fpsCount = count; decodedAt = decoded
                         workTotal = 0; workCount = 0; worstWork = 0L
                     }
-                    val target = pacer.target(now, camMoving || now < interactionUntil, _ui.value.thermal)
+                    val target = pacer.target(now, camMoving || now < interactionUntil, _ui.value.thermal, _ui.value.idleSeconds)
                     if (_ui.value.targetFps != target) _ui.update { it.copy(targetFps = target) }
                     delay(com.example.opendash.dash.video.StableFramePacer.nextDelay(start, now, target))
                 }
@@ -1273,6 +1297,7 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     override fun onCleared() {
+        batteryMonitor.finish()
         super.onCleared()
         stopRecording()        // save the in-progress ride if the app is closed mid-session
         teardown()

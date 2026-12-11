@@ -155,7 +155,21 @@ fun SettingsScreen(
                     }
                 }
             }
-            Text("Após 4 s parado: 2 FPS. Com aquecimento: limite automático de 8 ou 4 FPS.", color = TextMid, fontSize = 12.sp)
+            var idleDraft by remember(dash.idleSeconds) { mutableStateOf(dash.idleSeconds.toFloat()) }
+            Text("Tempo parado antes de reduzir a 2 FPS: ${idleDraft.toInt()} s", color = TextHi, fontSize = 15.sp)
+            Slider(value=idleDraft, onValueChange={ idleDraft=it },
+                onValueChangeFinished={ dashViewModel.setIdleSeconds(idleDraft.toInt()) },
+                valueRange=0f..120f, steps=119)
+            Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.SpaceBetween) {
+                Text("0 s",color=TextMid,fontSize=12.sp)
+                Text("120 s",color=TextMid,fontSize=12.sp)
+            }
+            Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(8.dp)) {
+                listOf(4,10,30,60).forEach { sec ->
+                    androidx.compose.material3.TextButton(onClick={idleDraft=sec.toFloat(); dashViewModel.setIdleSeconds(sec)}) { Text("${sec}s") }
+                }
+            }
+            Text("O ajuste vale imediatamente. Ao detectar movimento, o FPS volta ao limite ativo. Com aquecimento: limite automático de 8 ou 4 FPS.", color = TextMid, fontSize = 12.sp)
             if (dash.activeFps > 0) {
                 Text("Limite ativo: ${dash.activeFps} FPS • alvo atual: ${dash.targetFps} FPS", color = TextHi, fontSize = 13.sp)
                 Text("Codificado: %.1f • confirmado pelo painel: %.1f FPS".format(dash.effectiveFps, dash.decodedFps), color = TextMid, fontSize = 12.sp)
@@ -171,6 +185,12 @@ fun SettingsScreen(
                 Switch(checked = dash.adaptiveMotion, onCheckedChange = { dashViewModel.setAdaptiveMotion(it) })
             }
             Text("Desativada: mantém a interpolação original da V0.16. Compare com ela antes de ativar.", color = TextMid, fontSize = 12.sp)
+        }
+        SectionLabel("Consumo de bateria")
+        var showBattery by remember { mutableStateOf(false) }
+        SettingsGroup(padding = 14.dp) {
+            OpenDashBtn(if(showBattery) "Ocultar medição" else "Abrir medição de consumo", onClick={showBattery=!showBattery}, variant=BtnVariant.Secondary, modifier=Modifier.fillMaxWidth())
+            if(showBattery) BatteryTrialPanel(dashViewModel)
         }
         SectionLabel("Instruções de voz")
         SettingsGroup(padding = 14.dp) {

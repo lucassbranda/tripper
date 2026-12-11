@@ -10,6 +10,14 @@ class StableFramePacerTest {
         assertEquals(8,p.target(5100,true,"OK"))
         assertEquals(4,p.target(5200,true,"Hot"))
     }
+    @Test fun adjustableIdleDelayAndImmediateWake() {
+        val p=StableFramePacer(FrameRateMode.ECO)
+        assertEquals(8,p.target(1000,true,"OK",10))
+        assertEquals(8,p.target(10999,false,"OK",10))
+        assertEquals(2,p.target(11000,false,"OK",10))
+        assertEquals(8,p.target(11001,true,"OK",0))
+        assertEquals(2,p.target(11002,false,"OK",0))
+    }
     @Test fun noCatchupBurst() {
         assertEquals(105L,StableFramePacer.nextDelay(100,120,8))
         assertEquals(2L,StableFramePacer.nextDelay(100,500,8))
