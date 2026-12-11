@@ -1,4 +1,4 @@
-name: Himalayan Connect - baseline APK
+name: Himalayan Connect Google - base APK
 on:
   workflow_dispatch:
   push:
@@ -40,7 +40,7 @@ jobs:
       - name: Publish test APK
         uses: actions/upload-artifact@v4
         with:
-          name: Himalayan-Connect-baseline-arm64
+          name: Himalayan-Connect-Google-base-arm64
           path: app/build/outputs/apk/debug/*arm64*v8a*.apk
           if-no-files-found: error
       - name: Run unit tests

@@ -37,11 +37,11 @@ android {
     }
 
     defaultConfig {
-        applicationId = "com.opendash.app"
+        applicationId = "com.opendash.app.google"
         minSdk = 24
         targetSdk = 36
-        versionCode = 30
-        versionName = "0.18"
+        versionCode = 1
+        versionName = "0.1-base"
 
         buildConfigField(
             "String",
@@ -84,7 +84,7 @@ android {
     buildTypes {
         debug {
             applicationIdSuffix = ".mui3"
-            resValue("string", "app_name", "Himalayan Connect 450")
+            resValue("string", "app_name", "Himalayan Connect 450 Google (Base)")
         }
         release {
             isMinifyEnabled = true
