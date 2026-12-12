@@ -18,6 +18,7 @@ import com.example.opendash.dash.DashWifiManager
 import com.example.opendash.dash.WifiConnStatus
 import com.example.opendash.dash.map.LocationTracker
 import com.example.opendash.dash.map.MapRenderer
+import com.example.opendash.dash.map.MapTheme
 import com.example.opendash.dash.map.Mercator
 import com.example.opendash.dash.map.TileProvider
 import com.example.opendash.dash.nav.GeoPoint
@@ -78,6 +79,8 @@ data class DashUiState(
     val lastAckAgeMs: Long? = null,
     val mapZoom: Int = 18,
     val initialZoom: Int = 18,
+    val mapTheme: MapTheme = MapTheme.DARK,
+    val mapDark: Boolean = true,
     val remainingKm: Double? = null,
     val etaMinutes: Int? = null,
     val maneuver: String? = null,
@@ -110,7 +113,12 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
     private val fpsPreferences = app.getSharedPreferences("navigation_performance", android.content.Context.MODE_PRIVATE)
     @Volatile private var selectedMode = FrameRateMode.fromFps(fpsPreferences.getInt("stable_max_fps", 8))
     private val initialZoomPreference = fpsPreferences.getInt("initial_map_zoom",18).coerceIn(11,20)
+    private fun systemDark(): Boolean =
+        (getApplication<Application>().resources.configuration.uiMode and android.content.res.Configuration.UI_MODE_NIGHT_MASK) ==
+            android.content.res.Configuration.UI_MODE_NIGHT_YES
+    private val initialMapTheme = MapTheme.fromPreference(fpsPreferences.getString("map_theme",null))
     private val _ui = MutableStateFlow(DashUiState(requestedFps = selectedMode.maxFps,
+        mapTheme = initialMapTheme, mapDark = initialMapTheme.isDark(systemDark()),
         initialZoom = initialZoomPreference, mapZoom = initialZoomPreference,
         adaptiveMotion = fpsPreferences.getBoolean("adaptive_motion", false),
         idleSeconds = fpsPreferences.getInt("idle_seconds",4).coerceIn(0,120),
@@ -738,6 +746,12 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
 
     // ── Video + nav loop ────────────────────────────────────────────────────
 
+    fun setMapTheme(theme: MapTheme) {
+        fpsPreferences.edit().putString("map_theme",theme.name).apply()
+        _ui.update { it.copy(mapTheme=theme,mapDark=theme.isDark(systemDark())) }
+        interactionUntil = android.os.SystemClock.elapsedRealtime()+2_000L
+    }
+
     fun setReducedMap(enabled: Boolean) {
         fpsPreferences.edit().putBoolean("reduced_map", enabled).apply()
         _ui.update { it.copy(reducedMap = enabled) }
@@ -1008,7 +1022,13 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
         }
 
         val monoNow = android.os.SystemClock.elapsedRealtime()
-        if (monoNow - lastThermalCheck >= 2_000L) { updateThermal(); lastThermalCheck = monoNow }
+        if (monoNow - lastThermalCheck >= 2_000L) {
+            updateThermal(); lastThermalCheck = monoNow
+            if (_ui.value.mapTheme == MapTheme.AUTO) {
+                val dark = systemDark()
+                _ui.update { if(it.mapTheme == MapTheme.AUTO && it.mapDark != dark) it.copy(mapDark=dark) else it }
+            }
+        }
 
         // ── Predictive, framerate-independent camera (CarPlay-smooth) ──
         // Interpolate only the visible map; routing above always uses raw fixes.
@@ -1061,7 +1081,8 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
                 panX = panX, panY = panY, headingUp = headingUp && loc != null, heading = camHeading,
                 riderLat = frameRiderLat, riderLng = frameRiderLng, destLat = dLat, destLng = dLng,
                 destName = _ui.value.destinationName, route = r?.geometry ?: emptyList(),
-                gpsWeak = gpsStatus == GpsStatus.WEAK, gpsLost = gpsStatus == GpsStatus.LOST)
+                gpsWeak = gpsStatus == GpsStatus.WEAK, gpsLost = gpsStatus == GpsStatus.LOST,
+                darkTheme = _ui.value.mapDark)
         }
     }
 

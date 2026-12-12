@@ -14,7 +14,7 @@ import com.example.opendash.dash.nav.GeoPoint
 /**
  * Draws the navigation frame for the Tripper Dash (526 × 300).
  *
- * Layers: OSM tiles (already dark-filtered by TileProvider) → road route polyline
+ * Layers: OSM raster tiles (optional cached GPU color filter) → road route polyline
  * → destination pin → rider marker → top banner (name + remaining) → maneuver chip.
  * Optional heading-up rotation. Paint/Path/Rect objects are reused across frames
  * to avoid per-frame allocation churn.
@@ -42,17 +42,36 @@ class MapRenderer(private val tiles: TileProvider) {
         val etaSecondary: String? = null,  // smaller line, e.g. "18 km · 13:32"
         val gpsWeak: Boolean = false,
         val gpsLost: Boolean = false,
+        val darkTheme: Boolean = false,
     )
 
-    private val bgColor   = Color.rgb(229, 227, 223) // Google Maps land colour, behind missing tiles
+    private val bgColor = Color.rgb(229, 227, 223)
+    private val darkBgColor = Color.rgb(25, 28, 33)
+    private val darkRouteBlue = Color.rgb(92, 172, 255)
     private val routeBlue = Color.rgb(66, 133, 244)  // Google Maps directions blue (#4285F4)
     private val googleRed = Color.rgb(234, 67, 53)   // Google destination pin red (#EA4335)
 
-    private val tilePaint  = Paint(Paint.FILTER_BITMAP_FLAG).apply {
-        // Google tiles already carry the right colours/contrast — only a gentle
-        // saturation nudge to help against the dash TFT's daylight wash-out. No
-        // brightness/contrast tricks (those flattened or clipped the map before).
-        // Native OSM colors: no per-tile color matrix on the GPU.
+    private val tilePaint = Paint(Paint.FILTER_BITMAP_FLAG)
+    // A single immutable filter, reused by the existing hardware canvas. The
+    // downloaded raster and its parent/child fallbacks share the same tile cache.
+    // No CPU pixel conversion, extra bitmap, request, or cache reset at theme switch.
+    // Low saturation negative palette: pale land -> dark slate, dark labels -> light.
+    private val darkFilter = ColorMatrixColorFilter(ColorMatrix(floatArrayOf(
+        -0.27f,-0.53f,-0.10f,0f,235f,
+        -0.25f,-0.51f,-0.14f,0f,240f,
+        -0.23f,-0.48f,-0.19f,0f,247f,
+         0f,0f,0f,1f,0f
+    )))
+    private var appliedDark: Boolean? = null
+    private fun applyTheme(dark: Boolean) {
+        if (appliedDark == dark) return
+        appliedDark = dark
+        tilePaint.colorFilter = if (dark) darkFilter else null
+        routeCasing.color = if (dark) Color.rgb(13,23,38) else Color.WHITE
+        routePaint.color = if (dark) darkRouteBlue else routeBlue
+        standbyPaint.color = if (dark) Color.rgb(226,232,240) else Color.rgb(60,64,67)
+        attributionPaint.color = if (dark) Color.rgb(224,231,239) else Color.rgb(35,40,45)
+        attributionBg.color = if (dark) Color.argb(225,18,22,28) else Color.argb(225,255,255,255)
     }
     private val routeCasing = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.WHITE; style = Paint.Style.STROKE
@@ -139,7 +158,8 @@ class MapRenderer(private val tiles: TileProvider) {
         val w = canvas.width
         val h = canvas.height
         // drawColor ignores transforms; a rect respects reduced viewport clipping.
-        dotPaint.color = bgColor
+        applyTheme(f.darkTheme)
+        dotPaint.color = if (f.darkTheme) darkBgColor else bgColor
         canvas.drawRect(0f,0f,w.toFloat(),h.toFloat(),dotPaint)
 
         val rotate = f.headingUp
@@ -243,7 +263,7 @@ class MapRenderer(private val tiles: TileProvider) {
             val markerColor = when {
                 f.gpsLost -> Color.rgb(150, 154, 160)
                 f.gpsWeak -> Color.rgb(251, 188, 5)
-                else -> routeBlue
+                else -> if (f.darkTheme) darkRouteBlue else routeBlue
             }
             dotPaint.color = Color.argb(
                 60,

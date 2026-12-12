@@ -141,6 +141,24 @@ fun SettingsScreen(
             Text("Zoom atual: ${dash.mapZoom}. O ajuste inicial é salvo e aplicado ao mapa. O joystick continua funcionando manualmente.",color=TextMid,fontSize=12.sp)
             Text("Mapas em cache ajudam em falhas temporárias de internet. Não há download de regiões nem cálculo de rotas offline.",color=TextMid,fontSize=12.sp)
         }
+        SectionLabel("Tema do mapa no painel")
+        SettingsGroup(padding = 14.dp) {
+            val themes = listOf(
+                com.example.opendash.dash.map.MapTheme.LIGHT to "Claro",
+                com.example.opendash.dash.map.MapTheme.DARK to "Escuro",
+                com.example.opendash.dash.map.MapTheme.AUTO to "Automático (Android)",
+            )
+            themes.forEach { (theme, label) ->
+                Row(Modifier.fillMaxWidth().clickable { dashViewModel.setMapTheme(theme) },
+                    verticalAlignment=Alignment.CenterVertically) {
+                    androidx.compose.material3.RadioButton(selected=dash.mapTheme==theme,
+                        onClick={dashViewModel.setMapTheme(theme)})
+                    Text(label,color=TextHi,fontSize=15.sp)
+                }
+            }
+            Text("Escuro: fundo escuro, nomes de ruas claros e rota azul. Alteração imediata, sem reconectar ou baixar novamente os mapas.",color=TextMid,fontSize=12.sp)
+            Text("Automático segue o tema do Android. O protocolo da moto ainda não oferece um sinal de tema claro/escuro validado; selecione manualmente para combinar com o painel.",color=TextMid,fontSize=12.sp)
+        }
         SectionLabel("Fluidez do mapa (FPS)")
         SettingsGroup(padding = 14.dp) {
             Text("Teste com a moto parada. Selecione a fluidez, desconecte e reconecte para aplicar. 8 FPS preserva o perfil da V0.16.", color = TextMid, fontSize = 13.sp)
