@@ -159,6 +159,31 @@ fun SettingsScreen(
             Text("Escuro: fundo escuro, nomes de ruas claros e rota azul. Alteração imediata, sem reconectar ou baixar novamente os mapas.",color=TextMid,fontSize=12.sp)
             Text("Automático segue o tema do Android. O protocolo da moto ainda não oferece um sinal de tema claro/escuro validado; selecione manualmente para combinar com o painel.",color=TextMid,fontSize=12.sp)
         }
+        SectionLabel("Radares")
+        SettingsGroup(padding = 14.dp) {
+            Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text("Exibir radares no painel",color=TextHi,fontSize=15.sp)
+                    Text("Marcadores e aviso visual aproximado de proximidade.",color=TextMid,fontSize=12.sp)
+                }
+                Switch(checked=dash.radarsEnabled,onCheckedChange={dashViewModel.setRadarsEnabled(it)})
+            }
+            Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text("Atualizar automaticamente",color=TextHi,fontSize=15.sp)
+                    Text("OSM a cada 24h; CTTU Recife a cada 7 dias (durante uso conectado).",color=TextMid,fontSize=12.sp)
+                }
+                Switch(checked=dash.radarAuto,onCheckedChange={dashViewModel.setRadarAuto(it)})
+            }
+            val status=dash.radarStatus
+            fun date(value:Long):String = if(value<=0L) "Ainda não baixada" else
+                java.text.DateFormat.getDateTimeInstance(java.text.DateFormat.SHORT,java.text.DateFormat.SHORT).format(java.util.Date(value))
+            Text("OpenStreetMap: ${date(status.lastUpdated)}",color=TextMid,fontSize=12.sp)
+            Text("CTTU Recife: ${date(status.cttuUpdated)}",color=TextMid,fontSize=12.sp)
+            Text("${status.count} registros em cache da área e rota • ${status.notice}",color=TextHi,fontSize=12.sp)
+            if(!status.busy) OpenDashBtn("Atualizar agora",onClick={dashViewModel.refreshRadars()},variant=BtnVariant.Secondary,modifier=Modifier.fillMaxWidth())
+            Text("Raio de consulta de 50 km em torno de uma célula aproximada; antecipa a área da rota. Pontos baixados funcionam offline. Dados de radares fixos © OpenStreetMap contributors e CTTU Recife (ODbL). A cobertura e a velocidade cadastrada podem estar incompletas. Respeite sempre a sinalização.",color=TextMid,fontSize=12.sp)
+        }
         SectionLabel("Fluidez do mapa (FPS)")
         SettingsGroup(padding = 14.dp) {
             Text("Teste com a moto parada. Selecione a fluidez, desconecte e reconecte para aplicar. 8 FPS preserva o perfil da V0.16.", color = TextMid, fontSize = 13.sp)

@@ -25,13 +25,14 @@ class MotionInterpolator {
     private var previousFixMs: Long? = null
     private var typicalFixSeconds = 1.0
     private var predictionHorizon = 1.25
+    private var correctionSeconds = 0.65
     private val metersPerDegree = 111_195.0
 
     fun reset() {
         origin = null
         correctionNorth = 0.0; correctionEast = 0.0
         eastMps = 0.0; northMps = 0.0
-        previousFixMs = null; typicalFixSeconds = 1.0; predictionHorizon = 1.25
+        previousFixMs = null; typicalFixSeconds = 1.0; predictionHorizon = 1.25; correctionSeconds = 0.65
     }
 
     fun accept(lat: Double, lng: Double, speed: Double, bearing: Double?,
@@ -82,6 +83,12 @@ class MotionInterpolator {
         val estimatedLng = chosen.lng + eastMps*initialAge/lonScale
         correctionNorth = if (old != null) (old.lat-estimatedLat)*metersPerDegree else 0.0
         correctionEast = if (old != null) lonDelta(old.lng,estimatedLng)*lonScale else 0.0
+        // Shorter bounded correction for normal GNSS errors: reduce the lag on high zoom.
+        // If the old prediction is ahead of the new fix, allow enough settling time
+        // to avoid pulling the rider backwards at constant speed.
+        val ahead = if (usableSpeed > 0.0) (correctionNorth*northMps+correctionEast*eastMps)/usableSpeed else 0.0
+        val base = if (adaptiveMotion) (typicalFixSeconds*0.55).coerceIn(0.48,0.8) else 0.65
+        correctionSeconds = if (usableSpeed > 0.0) max(base, (1.5*ahead/usableSpeed).coerceIn(0.0,1.15)) else 0.50
         // Do not animate a false road after a genuine relocation or loss of fix.
         if (gap > 4000L || hypot(correctionNorth,correctionEast) > max(35.0, accuracy*2)) {
             correctionNorth = 0.0; correctionEast = 0.0
@@ -92,8 +99,7 @@ class MotionInterpolator {
         val p = origin ?: return null
         val elapsed = (nowMs-anchorMs).coerceAtLeast(0L)/1000.0
         val prediction = (initialAge+elapsed).coerceAtMost(predictionHorizon)
-        val settleSeconds = if (adaptiveMotion && predictionHorizon > 1.25) (typicalFixSeconds*0.70).coerceIn(0.65,0.95) else 0.85
-        val t = (elapsed/settleSeconds).coerceIn(0.0,1.0)
+        val t = (elapsed/correctionSeconds).coerceIn(0.0,1.0)
         val remaining = 1.0 - t*t*(3.0-2.0*t)
         val lonScale = metersPerDegree * cos(Math.toRadians(p.lat)).coerceAtLeast(0.01)
         return Point(p.lat + (northMps*prediction+correctionNorth*remaining)/metersPerDegree,

@@ -43,6 +43,7 @@ class MapRenderer(private val tiles: TileProvider) {
         val gpsWeak: Boolean = false,
         val gpsLost: Boolean = false,
         val darkTheme: Boolean = false,
+        val radars: RadarDisplay = RadarDisplay(),
     )
 
     private val bgColor = Color.rgb(229, 227, 223)
@@ -118,6 +119,15 @@ class MapRenderer(private val tiles: TileProvider) {
     private val tiltMatrix = Matrix()
     private val tiltSrc = FloatArray(8)
     private val tiltDst = FloatArray(8)
+    private data class ProjectedRadar(val x: Double, val y: Double, val label: String)
+    private var radarList: List<RadarPoint>? = null
+    private var radarZoom = -1
+    private var radarProjected: List<ProjectedRadar> = emptyList()
+    private val radarInk = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val radarText = Paint(Paint.ANTI_ALIAS_FLAG).apply { textAlign=Paint.Align.CENTER; isFakeBoldText=true; textSize=10f }
+    private val radarAlertText = Paint(Paint.ANTI_ALIAS_FLAG).apply { textAlign=Paint.Align.CENTER; isFakeBoldText=true; textSize=13f }
+    private val radarX = FloatArray(24)
+    private val radarY = FloatArray(24)
 
     /** Reproject georeferenced cached tiles, never a screenshot with stale positions.
      * Parent covers zoom-in; children cover zoom-out, with parent behind partial coverage.
@@ -248,6 +258,31 @@ class MapRenderer(private val tiles: TileProvider) {
             canvas.restore()
         }
 
+        // Radar coordinates are projected only when the GPS-cadence list or zoom changes.
+        if (radarList !== f.radars.points || radarZoom != f.zoom) {
+            radarList=f.radars.points; radarZoom=f.zoom
+            radarProjected=f.radars.points.map { p -> ProjectedRadar(
+                Mercator.lngToTileX(p.lng,f.zoom)*ts, Mercator.latToTileY(p.lat,f.zoom)*ts,
+                p.limit?.toString() ?: "R") }
+        }
+        var shown = 0
+        for (p in radarProjected) {
+            if(shown>=radarX.size) break
+            val x=(p.x-left).toFloat(); val y=(p.y-top).toFloat()
+            tmpRect.set(x-12,y-12,x+12,y+12)
+            @Suppress("DEPRECATION")
+            if(canvas.quickReject(tmpRect,Canvas.EdgeType.AA)) continue
+            var overlap=false
+            for(i in 0 until shown) if(kotlin.math.abs(radarX[i]-x)<26 && kotlin.math.abs(radarY[i]-y)<26) { overlap=true; break }
+            if(overlap) continue
+            radarX[shown]=x; radarY[shown]=y; shown++
+            radarInk.color=Color.rgb(202,46,40); canvas.drawCircle(x,y,11f,radarInk)
+            radarInk.color=Color.WHITE; canvas.drawCircle(x,y,8.2f,radarInk)
+            radarText.color=Color.rgb(35,40,45)
+            canvas.save(); if(rotate) canvas.rotate(f.heading,x,y)
+            canvas.drawText(p.label,x,y+3.5f,radarText); canvas.restore()
+        }
+
         // ── Destination pin ──
         if (f.destLat != null && f.destLng != null) {
             val dx = sx(f.destLng); val dy = sy(f.destLat)
@@ -307,7 +342,16 @@ class MapRenderer(private val tiles: TileProvider) {
             canvas.drawText(label, center, top + 6f - font.ascent, gpsPillText)
         }
 
-        val credit = "© OpenStreetMap contributors"
+        f.radars.alert?.let { a ->
+            val msg = "Radar próximo · ${a.distanceM} m" + (a.radar.limit?.let { " · $it km/h" } ?: "")
+            val center=w/2f; val y=h-55f
+            val half=radarAlertText.measureText(msg)/2+12f
+            radarInk.color=Color.argb(238,32,34,40)
+            canvas.drawRoundRect(center-half,y-13f,center+half,y+10f,8f,8f,radarInk)
+            radarAlertText.color=Color.rgb(255,210,115)
+            canvas.drawText(msg,center,y+3f,radarAlertText)
+        }
+        val credit = if(f.radars.points.any { it.source == "CTTU" }) "© OpenStreetMap contributors · CTTU Recife" else "© OpenStreetMap contributors"
         val creditW = attributionPaint.measureText(credit) + 12f
         val creditX = w / 2f
         canvas.drawRoundRect(creditX-creditW/2, h-22f, creditX+creditW/2, h-5f, 4f, 4f, attributionBg)

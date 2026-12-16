@@ -20,6 +20,10 @@ import com.example.opendash.dash.map.LocationTracker
 import com.example.opendash.dash.map.MapRenderer
 import com.example.opendash.dash.map.MapTheme
 import com.example.opendash.dash.map.Mercator
+import com.example.opendash.dash.map.RadarRepository
+import com.example.opendash.dash.map.RadarStatus
+import com.example.opendash.dash.map.RadarLogic
+import com.example.opendash.dash.map.RadarDisplay
 import com.example.opendash.dash.map.TileProvider
 import com.example.opendash.dash.nav.GeoPoint
 import com.example.opendash.dash.nav.NavEngine
@@ -41,6 +45,7 @@ import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -81,6 +86,9 @@ data class DashUiState(
     val initialZoom: Int = 18,
     val mapTheme: MapTheme = MapTheme.DARK,
     val mapDark: Boolean = true,
+    val radarsEnabled: Boolean = true,
+    val radarAuto: Boolean = true,
+    val radarStatus: RadarStatus = RadarStatus(),
     val remainingKm: Double? = null,
     val etaMinutes: Int? = null,
     val maneuver: String? = null,
@@ -120,6 +128,8 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
     private val _ui = MutableStateFlow(DashUiState(requestedFps = selectedMode.maxFps,
         mapTheme = initialMapTheme, mapDark = initialMapTheme.isDark(systemDark()),
         initialZoom = initialZoomPreference, mapZoom = initialZoomPreference,
+        radarsEnabled = fpsPreferences.getBoolean("radars_enabled",true),
+        radarAuto = fpsPreferences.getBoolean("radar_auto",true),
         adaptiveMotion = fpsPreferences.getBoolean("adaptive_motion", false),
         idleSeconds = fpsPreferences.getInt("idle_seconds",4).coerceIn(0,120),
         nativeModeEnabled = false, nativeOnly = false, reducedMap = fpsPreferences.getBoolean("reduced_map", false)))
@@ -139,6 +149,8 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
     private val tiles       = TileProvider(app, viewModelScope)
     private val location    = LocationTracker(app)
     private val mapRenderer = MapRenderer(tiles)
+    private val radarRepository = RadarRepository(app,viewModelScope)
+    @Volatile private var radarDisplay = RadarDisplay()
     private val powerManager = app.getSystemService(Application.POWER_SERVICE) as PowerManager
     private val mediaInfo = MediaInfoProvider(app)
     private val callController = CallController(app)
@@ -269,6 +281,28 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
             }.distinctUntilChanged().collect { profile ->
                 if (profile == null) batteryMonitor.finish() else batteryMonitor.begin(profile)
             }
+        }
+
+        // Refresh and calculate radar overlays independently of video pacing. Reuse the existing GPS.
+        viewModelScope.launch { radarRepository.updates.collect { status -> _ui.update { it.copy(radarStatus=status) } } }
+        viewModelScope.launch {
+            combine(session.state,_ui.map { it.radarsEnabled to it.radarAuto }.distinctUntilChanged()) { state, flags -> state to flags }
+                .distinctUntilChanged().collectLatest { (state, flags) ->
+                    radarDisplay=RadarDisplay()
+                    if(state!=DashState.STREAMING || !flags.first) return@collectLatest
+                    while(isActive) {
+                        val loc=location.location.value
+                        if(loc!=null && RadarLogic.valid(loc.latitude,loc.longitude)) {
+                            val center=GeoPoint(loc.latitude,loc.longitude)
+                            val age=(android.os.SystemClock.elapsedRealtime()-loc.elapsedRealtimeNanos/1_000_000L).coerceAtLeast(0L)
+                            if(age<=10_000L) radarRepository.request(center,radarAhead(center),flags.second)
+                            val fresh=age<=3000L && loc.hasAccuracy() && loc.accuracy<=25f && loc.hasSpeed() && loc.speed>=1.5f
+                            val bearing=if(fresh && loc.hasBearing()) loc.bearing.toDouble() else null
+                            radarDisplay=withContext(Dispatchers.Default) { RadarLogic.nearby(radarRepository.points,center,bearing,fresh) }
+                        } else radarDisplay=RadarDisplay()
+                        delay(1000L)
+                    }
+                }
         }
 
         // Network callbacks arrive on main; invalidate the old UDP/auth/video session
@@ -752,6 +786,30 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
         interactionUntil = android.os.SystemClock.elapsedRealtime()+2_000L
     }
 
+    private fun radarAhead(center:GeoPoint):GeoPoint? {
+        val r=route ?: return null
+        if(r.geometry.isEmpty() || r.cumulative.size!=r.geometry.size) return null
+        val target=(progressM+40_000.0).coerceAtMost(r.totalMeters)
+        val index=r.cumulative.binarySearch(target).let { if(it>=0) it else -it-1 }.coerceIn(0,r.geometry.lastIndex)
+        return r.geometry[index].takeIf { GeoPoint.distMeters(center,it)>=25_000.0 }
+    }
+
+    fun setRadarsEnabled(enabled:Boolean) {
+        fpsPreferences.edit().putBoolean("radars_enabled",enabled).apply()
+        _ui.update { it.copy(radarsEnabled=enabled) }
+        if(!enabled) radarDisplay=RadarDisplay()
+    }
+    fun setRadarAuto(enabled:Boolean) {
+        fpsPreferences.edit().putBoolean("radar_auto",enabled).apply()
+        _ui.update { it.copy(radarAuto=enabled) }
+    }
+    fun refreshRadars() {
+        val loc=location.lastKnown()?.takeIf { RadarLogic.valid(it.latitude,it.longitude) }
+        if(loc==null) { _ui.update { it.copy(radarStatus=it.radarStatus.copy(notice="Sem localização; abra o mapa ou conecte a moto")) }; return }
+        val center=GeoPoint(loc.latitude,loc.longitude)
+        radarRepository.request(center,radarAhead(center),true,force=true)
+    }
+
     fun setReducedMap(enabled: Boolean) {
         fpsPreferences.edit().putBoolean("reduced_map", enabled).apply()
         _ui.update { it.copy(reducedMap = enabled) }
@@ -1052,7 +1110,10 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
         val nowNs = System.nanoTime()
         val dt = if (lastTickNs == 0L) 0.042 else ((nowNs - lastTickNs) / 1e9).coerceIn(0.0, 0.5)
         lastTickNs = nowNs
-        val a = if (camInit) (1.0 - Math.exp(-dt / SMOOTH_TAU)) else 1.0
+        // Small heading changes are filtered more; sharp curves respond faster. Same frame rate.
+        val headingChange = kotlin.math.abs((((heading-camHdg)%360f)+540f)%360f-180f)
+        val headingTau=if(headingChange>25f) 0.08 else if(headingChange>8f) 0.12 else 0.20
+        val a = if (camInit) (1.0 - Math.exp(-dt / headingTau)) else 1.0
 
         val prevLat = camLat; val prevLng = camLng
         if (haveTarget) {
@@ -1082,7 +1143,7 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
                 riderLat = frameRiderLat, riderLng = frameRiderLng, destLat = dLat, destLng = dLng,
                 destName = _ui.value.destinationName, route = r?.geometry ?: emptyList(),
                 gpsWeak = gpsStatus == GpsStatus.WEAK, gpsLost = gpsStatus == GpsStatus.LOST,
-                darkTheme = _ui.value.mapDark)
+                darkTheme = _ui.value.mapDark, radars = if(_ui.value.radarsEnabled) radarDisplay else RadarDisplay())
         }
     }
 

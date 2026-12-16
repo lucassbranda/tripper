@@ -33,6 +33,13 @@ class MotionInterpolatorTest {
         m.accept(0.0,0.000126,10.0,90.0,5.0,2400,0)
         assertEquals(m.position(3650),m.position(8000))
     }
+    @Test fun correctionSettlesWithoutAdditionalFrameRate() {
+        val m=MotionInterpolator()
+        m.accept(0.0,0.0,10.0,0.0,4.0,1000,0)
+        m.accept(0.00012,0.0,10.0,0.0,4.0,2000,0)
+        // By 650ms the ordinary correction is settled, with the same GNSS cadence.
+        assertEquals(0.00012+6.5/111195.0,m.position(2650)!!.lat,1e-9)
+    }
     @Test fun stationaryNoiseDoesNotMoveMap() {
         val m = MotionInterpolator()
         m.accept(0.0,0.0,0.0,null,5.0,1000,0)
