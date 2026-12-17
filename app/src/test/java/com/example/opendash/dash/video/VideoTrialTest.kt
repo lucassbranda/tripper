@@ -7,7 +7,12 @@ class VideoTrialTest {
     @Test fun trajectoryAndIndependentSimulation() {
         val c=TrialDrive(false,false)
         val d=TrialDrive(true,true)
-        assertEquals(c.sample(0),d.sample(0))
+        // The interpolator normalizes longitude modulo 360; allow only sub-millimetre rounding.
+        val a=c.sample(0)
+        val b=d.sample(0)
+        assertEquals(a.lat,b.lat,1e-10)
+        assertEquals(a.lng,b.lng,1e-10)
+        assertEquals(a.heading,b.heading,0f)
         assertEquals(45f,c.sample(15000).heading,0.01f)
         assertEquals(90f,c.sample(30000).heading,0.01f)
         assertEquals(150.0,(c.sample(10000).lat-c.sample(0).lat)*111195,0.01)
