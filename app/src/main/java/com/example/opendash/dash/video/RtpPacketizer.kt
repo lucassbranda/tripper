@@ -27,10 +27,10 @@ class RtpPacketizer(private val onPacket: (ByteArray) -> Unit) {
      * Packetize a single NAL unit.
      * @param nal         raw NAL bytes (no start code)
      * @param endOfAU     true if this is the last NAL in the access unit (triggers marker bit)
-     * @param wallClockMs monotonic wall clock in milliseconds
+     * @param timestamp90k monotonic presentation timestamp in 90 kHz ticks
      */
-    fun packetize(nal: ByteArray, endOfAU: Boolean, wallClockMs: Long) {
-        val ts = (tsBase + wallClockMs * 90L) and 0xFFFFFFFFL
+    fun packetize(nal: ByteArray, endOfAU: Boolean, timestamp90k: Long) {
+        val ts = (tsBase + timestamp90k) and 0xFFFFFFFFL
         if (nal.size <= MAX_PAYLOAD) {
             emit(nal, marker = endOfAU, ts = ts)
         } else {

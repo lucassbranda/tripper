@@ -39,6 +39,9 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.nativeCanvas
+import com.example.opendash.dash.map.RadarAlertStyle
+import com.example.opendash.dash.map.RadarAlertLayout
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.foundation.Image
 import androidx.compose.ui.graphics.drawscope.Stroke
@@ -175,6 +178,45 @@ fun SettingsScreen(
                 }
                 Switch(checked=dash.radarAuto,onCheckedChange={dashViewModel.setRadarAuto(it)})
             }
+            val savedStyle=dash.radarAlertStyle
+            var alertStyle by remember(savedStyle) { mutableStateOf(savedStyle) }
+            Spacer(Modifier.height(8.dp))
+            Text("Personalizar aviso de radar",color=TextHi,fontSize=16.sp,fontWeight=FontWeight.Bold)
+            Text("Somente o aviso de aproximação. Não altera os marcadores sobre as ruas.",color=TextMid,fontSize=12.sp)
+            Canvas(Modifier.fillMaxWidth().height(166.dp)) {
+                val c=drawContext.canvas.nativeCanvas
+                val scale=minOf(size.width/526f,size.height/300f)
+                val p=android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG)
+                c.save()
+                c.translate((size.width-526f*scale)/2,(size.height-300f*scale)/2)
+                c.scale(scale,scale)
+                p.color=android.graphics.Color.rgb(23,29,38)
+                c.drawCircle(263f,150f,148f,p)
+                p.color=android.graphics.Color.rgb(66,79,94)
+                p.style=android.graphics.Paint.Style.STROKE;p.strokeWidth=2f
+                c.drawCircle(263f,150f,141f,p)
+                p.style=android.graphics.Paint.Style.FILL
+                val msg="Radar próximo · 300 m · 60 km/h"
+                p.textSize=13f;p.isFakeBoldText=true;p.textAlign=android.graphics.Paint.Align.CENTER
+                val bounds=RadarAlertLayout.bounds(526f,300f,p.measureText(msg)+24f,25f,alertStyle)
+                p.color=android.graphics.Color.rgb(42,45,53)
+                c.drawRoundRect(bounds.cx-bounds.halfW,bounds.cy-bounds.halfH,bounds.cx+bounds.halfW,bounds.cy+bounds.halfH,8f*bounds.scale,8f*bounds.scale,p)
+                p.color=android.graphics.Color.rgb(255,210,115);p.textSize=13f*bounds.scale
+                val fm=p.fontMetrics
+                c.drawText(msg,bounds.cx,bounds.cy-(fm.ascent+fm.descent)/2,p)
+                c.restore()
+            }
+            Text("Tamanho: ${alertStyle.sizePercent}%",color=TextHi,fontSize=14.sp)
+            Slider(value=alertStyle.sizePercent.toFloat(),onValueChange={alertStyle=alertStyle.copy(sizePercent=it.toInt())},
+                onValueChangeFinished={dashViewModel.setRadarAlertStyle(alertStyle)},valueRange=60f..160f,steps=9)
+            Text("Posição horizontal: ${alertStyle.horizontal}%",color=TextHi,fontSize=14.sp)
+            Slider(value=alertStyle.horizontal.toFloat(),onValueChange={alertStyle=alertStyle.copy(horizontal=it.toInt())},
+                onValueChangeFinished={dashViewModel.setRadarAlertStyle(alertStyle)},valueRange=0f..100f,steps=19)
+            Text("Posição vertical: ${alertStyle.vertical}%",color=TextHi,fontSize=14.sp)
+            Slider(value=alertStyle.vertical.toFloat(),onValueChange={alertStyle=alertStyle.copy(vertical=it.toInt())},
+                onValueChangeFinished={dashViewModel.setRadarAlertStyle(alertStyle)},valueRange=0f..100f,steps=19)
+            Text("Os limites são ajustados ao formato circular do painel, para evitar cortar o texto.",color=TextMid,fontSize=12.sp)
+            OpenDashBtn("Restaurar posição e tamanho",onClick={dashViewModel.setRadarAlertStyle(RadarAlertStyle())},variant=BtnVariant.Secondary,modifier=Modifier.fillMaxWidth())
             val status=dash.radarStatus
             fun date(value:Long):String = if(value<=0L) "Ainda não baixada" else
                 java.text.DateFormat.getDateTimeInstance(java.text.DateFormat.SHORT,java.text.DateFormat.SHORT).format(java.util.Date(value))
@@ -183,6 +225,41 @@ fun SettingsScreen(
             Text("${status.count} registros em cache da área e rota • ${status.notice}",color=TextHi,fontSize=12.sp)
             if(!status.busy) OpenDashBtn("Atualizar agora",onClick={dashViewModel.refreshRadars()},variant=BtnVariant.Secondary,modifier=Modifier.fillMaxWidth())
             Text("Raio de consulta de 50 km em torno de uma célula aproximada; antecipa a área da rota. Pontos baixados funcionam offline. Dados de radares fixos © OpenStreetMap contributors e CTTU Recife (ODbL). A cobertura e a velocidade cadastrada podem estar incompletas. Respeite sempre a sinalização.",color=TextMid,fontSize=12.sp)
+        }
+        SectionLabel("Diagnóstico de vídeo")
+        SettingsGroup(padding=14.dp) {
+            Text("Teste com a moto parada e sem rota. O modo de teste usa o limite de FPS selecionado sem redução por inatividade; a proteção térmica continua ativa. Volte ao modo normal antes de sair.",color=TextMid,fontSize=12.sp)
+            val testOptions=listOf(0 to "Normal",1 to "Teste A — mapa real",2 to "Teste B — animação sem mapa")
+            for((mode,name) in testOptions) {
+                Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically) {
+                    androidx.compose.material3.RadioButton(selected=dash.videoTestMode==mode,
+                        enabled=mode==0 || !dash.hasRoute,onClick={dashViewModel.setVideoTestMode(mode)})
+                    Text(name,color=TextHi,fontSize=14.sp)
+                }
+            }
+            val d=dash.videoDiagnostics
+            fun intervals(v:com.example.opendash.dash.video.IntervalSummary):String =
+                if(v.count==0) "Aguardando" else "%.0f / %d ms".format(v.mean,v.worst)
+            Text("Intervalo médio / maior nos últimos ~2 segundos",color=TextMid,fontSize=12.sp)
+            Text("Renderização: ${intervals(d.rendered)}",color=TextHi,fontSize=13.sp)
+            Text("Codificação: ${intervals(d.encoded)}",color=TextHi,fontSize=13.sp)
+            Text("Envio RTP: ${intervals(d.sent)}",color=TextHi,fontSize=13.sp)
+            Text("Confirmação painel: ${intervals(d.confirmed)}",color=TextHi,fontSize=13.sp)
+            Text("Alvo: ${dash.targetFps} • codificado: %.1f • enviado: %.1f • confirmado: %.1f FPS".format(dash.effectiveFps,d.sentFps,dash.decodedFps),color=TextHi,fontSize=12.sp)
+            Text("Pior desenho: ${d.worstRenderMs} ms • envio: ${d.worstSendMs} ms • fila: ${d.worstQueueMs} ms",color=TextMid,fontSize=12.sp)
+            Text("Último IDR: ${d.lastIdrBytes/1024} KiB • descartes: ${d.dropped} • ressincronizações: ${d.resyncs}",color=TextMid,fontSize=12.sp)
+            Text("Confirmações são indicações de decodificação; não medem diretamente a imagem exibida.",color=TextMid,fontSize=11.sp)
+            OpenDashBtn("Copiar diagnóstico",onClick={
+                val report=buildString {
+                    appendLine("Himalayan V0.22 • teste: ${testOptions.firstOrNull { it.first==dash.videoTestMode }?.second} • alvo ${dash.targetFps} FPS • térmico ${dash.thermal}")
+                    appendLine("Render: ${intervals(d.rendered)} | Encode: ${intervals(d.encoded)} | RTP: ${intervals(d.sent)} | ACK: ${intervals(d.confirmed)}")
+                    appendLine("Codificado: ${dash.effectiveFps}; enviado: ${d.sentFps}; confirmado: ${dash.decodedFps} FPS")
+                    appendLine("Pior desenho ${d.worstRenderMs} ms; envio ${d.worstSendMs} ms; fila ${d.worstQueueMs} ms; IDR ${d.lastIdrBytes} bytes; descartes ${d.dropped}; resyncs ${d.resyncs}")
+                }
+                val clip=ctx.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+                clip.setPrimaryClip(android.content.ClipData.newPlainText("Diagnóstico de vídeo",report))
+                android.widget.Toast.makeText(ctx,"Diagnóstico copiado",android.widget.Toast.LENGTH_SHORT).show()
+            },variant=BtnVariant.Secondary,modifier=Modifier.fillMaxWidth())
         }
         SectionLabel("Fluidez do mapa (FPS)")
         SettingsGroup(padding = 14.dp) {

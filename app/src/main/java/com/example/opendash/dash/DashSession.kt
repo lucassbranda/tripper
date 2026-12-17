@@ -60,6 +60,7 @@ class DashSession(private val scope: CoroutineScope) {
     // Read-only count of existing decoded-frame notifications; no wire changes.
     private val decodedCount = java.util.concurrent.atomic.AtomicLong(0)
     val decodedFrames: Long get() = decodedCount.get()
+    val ackIntervals = com.example.opendash.dash.video.FrameIntervalWindow()
     @Volatile private var connectionDecodedStart = 0L
 
     @Volatile var destinationName: String = "OpenDash"
@@ -291,6 +292,7 @@ class DashSession(private val scope: CoroutineScope) {
             if (generation != connectionGeneration || socket !== sock) return
             nativeOnly = false
             projectionPaused = false
+            ackIntervals.reset()
             connectionDecodedStart = decodedFrames
             lastDecodedAt = -1L
             navChromeEnabled = destinationName != "OpenDash"
@@ -434,6 +436,7 @@ class DashSession(private val scope: CoroutineScope) {
                 sock.send(DashCommands.frameDecodedIdr())
                 lastDecodedAt = android.os.SystemClock.elapsedRealtime()
                 decodedCount.incrementAndGet()
+                ackIntervals.record(lastDecodedAt)
                 continue
             }
             // ── 09 04 55: P-frame decoded → q3c.K2 ──
@@ -443,6 +446,7 @@ class DashSession(private val scope: CoroutineScope) {
                 sock.send(DashCommands.frameDecodedP())
                 lastDecodedAt = android.os.SystemClock.elapsedRealtime()
                 decodedCount.incrementAndGet()
+                ackIntervals.record(lastDecodedAt)
                 continue
             }
             // Official APK: 09 07 55/AA selects analog/digital.

@@ -23,10 +23,10 @@ import com.example.opendash.util.DebugLog
  * canvas — call [renderFrame] with a draw lambda, then [drain] to pull
  * encoded NAL data out.
  *
- * @param onEncodedData  called with (annexBBytes, isKeyFrame) for each output buffer.
+ * @param onEncodedData  called with (annexBBytes, presentationTimeUs) for each complete output buffer.
  */
 class DashEncoder(
-    private val onEncodedData: (ByteArray, Boolean) -> Unit,
+    private val onEncodedData: (ByteArray, Long) -> Unit,
     private val mode: FrameRateMode = FrameRateMode.COMPATIBILITY,
 ) {
     companion object {
@@ -42,6 +42,8 @@ class DashEncoder(
     private var codec: MediaCodec? = null
     private var inputSurface: Surface? = null
     private val bufferInfo = MediaCodec.BufferInfo()
+    private var partial: java.io.ByteArrayOutputStream? = null
+    private var partialPtsUs = 0L
 
     fun prepare() {
         val format = MediaFormat.createVideoFormat(MIME, WIDTH, HEIGHT).apply {
@@ -116,7 +118,6 @@ class DashEncoder(
                     val buf = codec.getOutputBuffer(idx) ?: run {
                         codec.releaseOutputBuffer(idx, false); return@repeat
                     }
-                    val isKey = (info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0
                     // Pass EVERY buffer through, including CODEC_CONFIG (SPS/PPS) — the
                     // NAL processor needs the parameter sets to bundle them with each IDR,
                     // otherwise the dash can't initialise its decoder and times out.
@@ -124,7 +125,18 @@ class DashEncoder(
                         buf.position(info.offset)
                         buf.limit(info.offset + info.size)
                         val data = ByteArray(info.size).also { buf.get(it) }
-                        onEncodedData(data, isKey)
+                        // Some encoders split a frame across several output buffers.
+                        if ((info.flags and MediaCodec.BUFFER_FLAG_PARTIAL_FRAME) != 0) {
+                            val pending = partial ?: java.io.ByteArrayOutputStream().also { partial=it; partialPtsUs=info.presentationTimeUs }
+                            pending.write(data)
+                            if(pending.size()>2*1024*1024) { partial=null; error("Incomplete encoded frame too large") }
+                        } else {
+                            val pending=partial
+                            if(pending!=null) {
+                                pending.write(data); partial=null
+                                onEncodedData(pending.toByteArray(),partialPtsUs)
+                            } else onEncodedData(data,info.presentationTimeUs)
+                        }
                     }
                     codec.releaseOutputBuffer(idx, false)
                     if ((info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) return
@@ -144,6 +156,7 @@ class DashEncoder(
         runCatching { codec?.stop() }
         runCatching { codec?.release() }
         codec = null
+        partial=null
         inputSurface?.release(); inputSurface = null
     }
 }

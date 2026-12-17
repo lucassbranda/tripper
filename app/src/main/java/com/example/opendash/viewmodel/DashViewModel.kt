@@ -24,6 +24,7 @@ import com.example.opendash.dash.map.RadarRepository
 import com.example.opendash.dash.map.RadarStatus
 import com.example.opendash.dash.map.RadarLogic
 import com.example.opendash.dash.map.RadarDisplay
+import com.example.opendash.dash.map.RadarAlertStyle
 import com.example.opendash.dash.map.TileProvider
 import com.example.opendash.dash.nav.GeoPoint
 import com.example.opendash.dash.nav.NavEngine
@@ -36,6 +37,11 @@ import com.example.opendash.dash.video.FrameRatePolicy
 import com.example.opendash.dash.video.DashIdleRenderer
 import com.example.opendash.dash.video.NalProcessor
 import com.example.opendash.dash.video.RtpPacketizer
+import com.example.opendash.dash.video.PacedVideoQueue
+import com.example.opendash.dash.video.VideoRtpClock
+import com.example.opendash.dash.video.VideoSendCadence
+import com.example.opendash.dash.video.FrameIntervalWindow
+import com.example.opendash.dash.video.VideoDiagnostics
 import com.example.opendash.media.CallController
 import com.example.opendash.media.CallInfoProvider
 import com.example.opendash.media.IncomingCall
@@ -89,6 +95,9 @@ data class DashUiState(
     val radarsEnabled: Boolean = true,
     val radarAuto: Boolean = true,
     val radarStatus: RadarStatus = RadarStatus(),
+    val radarAlertStyle: RadarAlertStyle = RadarAlertStyle(),
+    val videoDiagnostics: VideoDiagnostics = VideoDiagnostics(),
+    val videoTestMode: Int = 0,
     val remainingKm: Double? = null,
     val etaMinutes: Int? = null,
     val maneuver: String? = null,
@@ -130,6 +139,8 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
         initialZoom = initialZoomPreference, mapZoom = initialZoomPreference,
         radarsEnabled = fpsPreferences.getBoolean("radars_enabled",true),
         radarAuto = fpsPreferences.getBoolean("radar_auto",true),
+        radarAlertStyle = RadarAlertStyle(fpsPreferences.getInt("radar_alert_size",100),
+            fpsPreferences.getInt("radar_alert_x",50),fpsPreferences.getInt("radar_alert_y",90)).clamped(),
         adaptiveMotion = fpsPreferences.getBoolean("adaptive_motion", false),
         idleSeconds = fpsPreferences.getInt("idle_seconds",4).coerceIn(0,120),
         nativeModeEnabled = false, nativeOnly = false, reducedMap = fpsPreferences.getBoolean("reduced_map", false)))
@@ -799,6 +810,16 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
         _ui.update { it.copy(radarsEnabled=enabled) }
         if(!enabled) radarDisplay=RadarDisplay()
     }
+    fun setRadarAlertStyle(style:RadarAlertStyle) {
+        val next=style.clamped()
+        fpsPreferences.edit().putInt("radar_alert_size",next.sizePercent).putInt("radar_alert_x",next.horizontal).putInt("radar_alert_y",next.vertical).apply()
+        _ui.update { it.copy(radarAlertStyle=next) }
+    }
+    fun setVideoTestMode(mode:Int) {
+        _ui.update { it.copy(videoTestMode=if(destLat==null && destLng==null) mode.coerceIn(0,2) else 0) }
+    }
+    private fun currentVideoTestMode():Int = if(destLat==null && destLng==null) _ui.value.videoTestMode else 0
+
     fun setRadarAuto(enabled:Boolean) {
         fpsPreferences.edit().putBoolean("radar_auto",enabled).apply()
         _ui.update { it.copy(radarAuto=enabled) }
@@ -844,17 +865,35 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
             if (session.state.value != DashState.READY) return@launch
             val generation = session.connectionGeneration
             val packetizer = RtpPacketizer { rtpPkt -> if (session.connectionGeneration == generation) session.sendRtp(rtpPkt) }
-            val nalProc = NalProcessor { nal, _ ->
-                packetizer.packetize(nal, endOfAU = true, wallClockMs = System.currentTimeMillis())
-            }
+            var nalProc = NalProcessor()
+            val queue = PacedVideoQueue(3)
+            val clock = VideoRtpClock()
+            val targetRate = java.util.concurrent.atomic.AtomicInteger(selectedMode.maxFps)
+            val needSync = java.util.concurrent.atomic.AtomicBoolean(false)
+            val sentCount = java.util.concurrent.atomic.AtomicInteger(0)
+            val renderedTiming=FrameIntervalWindow()
+            val encodedTiming=FrameIntervalWindow()
+            val sentTiming=FrameIntervalWindow()
+            val worstSend=java.util.concurrent.atomic.AtomicLong(0L)
+            val worstQueue=java.util.concurrent.atomic.AtomicLong(0L)
+            val lastIdrBytes=java.util.concurrent.atomic.AtomicInteger(0)
             encodedFrames.set(0)
-            val onEncoded: (ByteArray, Boolean) -> Unit = { bytes, _ ->
-                nalProc.process(bytes)
-                encodedFrames.incrementAndGet()
+            val onEncoded: (ByteArray, Long) -> Unit = { bytes, ptsUs ->
+                val now=android.os.SystemClock.elapsedRealtime()
+                nalProc.process(bytes,ptsUs,now)?.let { frame ->
+                    encodedTiming.record(now)
+                    encodedFrames.incrementAndGet()
+                    if(frame.key) lastIdrBytes.set(frame.bytes)
+                    if(queue.offer(frame)) needSync.set(true)
+                }
             }
             var activeMode = selectedMode
-            fun prepare(mode: FrameRateMode) = DashEncoder(onEncoded, mode).also { it.prepare() }
+            fun prepare(mode: FrameRateMode):DashEncoder {
+                queue.reset(); nalProc=NalProcessor()
+                return DashEncoder(onEncoded,mode).also { it.prepare() }
+            }
             var enc: DashEncoder? = null
+            var sender: Job? = null
             try {
                 enc = try { prepare(activeMode) } catch (e: Exception) {
                     activeMode = FrameRateMode.COMPATIBILITY
@@ -866,34 +905,70 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
                 camInit = false; lastTickNs = 0L; lastFixTime = 0L
                 motion.reset(); lastTravelHeading = 0f; lastPhoneUpdate = 0L
                 synchronized(navigationLock) { cachedNav = null; lastNavFix = Long.MIN_VALUE; arrivalCount = 0; arrivalFix = Long.MIN_VALUE }
+                targetRate.set(activeMode.maxFps)
+                session.ackIntervals.reset()
                 _ui.update { it.copy(activeFps = activeMode.maxFps, targetFps = activeMode.maxFps,
-                    frameCount = 0, effectiveFps = 0f, decodedFps = 0f, worstFrameMs = 0L,
+                    frameCount = 0, effectiveFps = 0f, decodedFps = 0f, worstFrameMs = 0L, videoDiagnostics=VideoDiagnostics(),
                     fpsNotice = if (activeMode != selectedMode) "Codificador: perfil de compatibilidade." else null) }
                 session.startStreaming()
+                // Independent paced worker: a batch of codec outputs is never sent as a burst.
+                sender=launch(Dispatchers.IO) {
+                    var lastStart=-1L
+                    while(isActive && session.connectionGeneration==generation) {
+                        val entry=queue.take()
+                        val wait=VideoSendCadence.delayMs(lastStart,android.os.SystemClock.elapsedRealtime(),targetRate.get())
+                        if(wait>0L) delay(wait)
+                        if(!queue.isCurrent(entry)) continue
+                        val start=android.os.SystemClock.elapsedRealtime()
+                        val frame=entry.unit
+                        val ts=clock.next(frame.ptsUs,targetRate.get())
+                        // All NALs of this frame share one timestamp; only the last has the marker.
+                        // Retain firmware-specific SPS/PPS/IDR bundling and existing RTP socket.
+                        for(i in frame.nals.indices) packetizer.packetize(frame.nals[i],i==frame.nals.lastIndex,ts)
+                        lastStart=start
+                        sentTiming.record(start)
+                        sentCount.incrementAndGet()
+                        val duration=android.os.SystemClock.elapsedRealtime()-start
+                        worstSend.updateAndGet { maxOf(it,duration) }
+                        worstQueue.updateAndGet { maxOf(it,start-frame.queuedMs) }
+                    }
+                }
                 var fpsAt = android.os.SystemClock.elapsedRealtime()
                 var fpsCount = 0
+                var sentAt = 0
                 var decodedAt = session.decodedFrames
                 var lowAckWindows = 0
-                var workTotal = 0L; var workCount = 0; var worstWork = 0L
+                var workTotal = 0L; var workCount = 0; var worstWork = 0L; var worstRender=0L
                 var lastProjectionRevision = session.projectionRevision
                 var lastRecovery = 0L
                 var failures = 0
                 var lastReduced = _ui.value.reducedMap
+                var lastTestMode=currentVideoTestMode()
+                var lastQueueSync=Long.MIN_VALUE
                 while (isActive && session.state.value == DashState.STREAMING && session.connectionGeneration == generation) {
                     val start = android.os.SystemClock.elapsedRealtime()
                     try {
                         val video = enc ?: error("Codificador indisponível")
-                        // Empty ready outputs first, never wait synchronously for a new buffer.
-                        video.drain()
                         val reduced = _ui.value.reducedMap
-                        if (lastProjectionRevision != session.projectionRevision || reduced != lastReduced) {
-                            lastProjectionRevision = session.projectionRevision; lastReduced = reduced
-                            runCatching { video.requestSyncFrame() }
-                            lowAckWindows = 0
+                        val testMode=currentVideoTestMode()
+                        if(lastProjectionRevision != session.projectionRevision || reduced != lastReduced || testMode!=lastTestMode) {
+                            lastProjectionRevision=session.projectionRevision; lastReduced=reduced; lastTestMode=testMode
+                            queue.reset()
+                            needSync.set(true)
+                            lowAckWindows=0
                         }
+                        if(needSync.get() && (lastQueueSync==Long.MIN_VALUE || start-lastQueueSync>=500L)) {
+                            needSync.set(false); lastQueueSync=start
+                            runCatching { video.requestSyncFrame() }
+                        }
+                        video.drain()
                         tick(render = true)
                         val frame = preparedFrame
+                        val renderStart=android.os.SystemClock.elapsedRealtime()
                         video.renderFrame { canvas -> drawProjection(canvas, frame, reduced) }
+                        val renderEnd=android.os.SystemClock.elapsedRealtime()
+                        renderedTiming.record(renderEnd)
+                        worstRender=maxOf(worstRender,renderEnd-renderStart)
                         video.drain()
                         failures = 0
                     } catch (e: CancellationException) {
@@ -905,6 +980,7 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
                             enc?.release(); enc = null
                             activeMode = FrameRateMode.COMPATIBILITY
                             pacer = com.example.opendash.dash.video.StableFramePacer(activeMode)
+                            targetRate.set(activeMode.maxFps)
                             enc = prepare(activeMode)
                             _ui.update { it.copy(activeFps = 4, fpsNotice = "Vídeo recuperado em 4 FPS.") }
                             failures = 0
@@ -915,19 +991,21 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
                     workTotal += work; workCount++; worstWork = maxOf(worstWork, work)
                     if (now - fpsAt >= 2000L) {
                         val count = encodedFrames.get()
+                        val sent=sentCount.get()
                         val elapsed = now-fpsAt
                         val fps = (count-fpsCount)*1000f/elapsed
+                        val sentFps=(sent-sentAt)*1000f/elapsed
                         val decoded = session.decodedFrames
                         val confirmed = (decoded-decodedAt)*1000f/elapsed
                         if (confirmed > 0f && reconnectAttempt != 0) reconnectAttempt = 0
                         val target = _ui.value.targetFps
-                        // Acks are an imperfect proxy for panel display; only react to a sustained severe deficit.
-                        lowAckWindows = if (target > 5 && fps >= 4 && confirmed < fps * 0.25f) lowAckWindows+1 else 0
+                        lowAckWindows = if (target > 5 && sentFps >= 4 && confirmed < sentFps * 0.25f) lowAckWindows+1 else 0
                         if (lowAckWindows >= 3 && now-lastRecovery > 15000L) {
                             val lower = FrameRatePolicy.lower(activeMode)
                             if (lower != activeMode) {
                                 enc?.release(); enc = null
                                 activeMode = lower
+                                targetRate.set(activeMode.maxFps)
                                 enc = prepare(activeMode)
                                 pacer = com.example.opendash.dash.video.StableFramePacer(activeMode)
                                 _ui.update { it.copy(activeFps = activeMode.maxFps, fpsNotice = "Perfil ajustado após baixa confirmação sustentada.") }
@@ -944,13 +1022,18 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
                             com.example.opendash.dash.protocol.NativeDisplayMode.DIGITAL -> "Digital"
                             else -> "Desconhecido"
                         }
-                        _ui.update { it.copy(effectiveFps = fps, decodedFps = confirmed, frameCount = count,
+                        val counters=queue.counters()
+                        val metrics=VideoDiagnostics(renderedTiming.snapshot(),encodedTiming.snapshot(),sentTiming.snapshot(),
+                            session.ackIntervals.snapshot(),sentFps,worstRender,worstSend.getAndSet(0L),worstQueue.getAndSet(0L),
+                            lastIdrBytes.get(),counters.first,counters.second)
+                        _ui.update { it.copy(effectiveFps = fps, decodedFps = confirmed, frameCount = count,videoDiagnostics=metrics,
                             frameWorkMs = workTotal.toFloat()/workCount.coerceAtLeast(1), worstFrameMs = worstWork,
                             nativeDisplayMode = modeLabel, projectionPaused = false, lastAckAgeMs = com.example.opendash.dash.ReconnectPolicy.confirmationAge(now,session.lastFrameConfirmationMs)) }
-                        fpsAt = now; fpsCount = count; decodedAt = decoded
-                        workTotal = 0; workCount = 0; worstWork = 0L
+                        fpsAt = now; fpsCount = count; sentAt=sent; decodedAt = decoded
+                        workTotal = 0; workCount = 0; worstWork = 0L; worstRender=0L
                     }
-                    val target = pacer.target(now, camMoving || now < interactionUntil, _ui.value.thermal, _ui.value.idleSeconds)
+                    val target = pacer.target(now, camMoving || now < interactionUntil || currentVideoTestMode()!=0, _ui.value.thermal, _ui.value.idleSeconds)
+                    targetRate.set(target)
                     if (_ui.value.targetFps != target) _ui.update { it.copy(targetFps = target) }
                     delay(com.example.opendash.dash.video.StableFramePacer.nextDelay(start, now, target))
                 }
@@ -963,6 +1046,7 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
                     session.disconnect(sendStop = false)
                 }
             } finally {
+                sender?.cancel()
                 enc?.release()
             }
         }
@@ -1143,7 +1227,8 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
                 riderLat = frameRiderLat, riderLng = frameRiderLng, destLat = dLat, destLng = dLng,
                 destName = _ui.value.destinationName, route = r?.geometry ?: emptyList(),
                 gpsWeak = gpsStatus == GpsStatus.WEAK, gpsLost = gpsStatus == GpsStatus.LOST,
-                darkTheme = _ui.value.mapDark, radars = if(_ui.value.radarsEnabled) radarDisplay else RadarDisplay())
+                darkTheme = _ui.value.mapDark, radars = if(_ui.value.radarsEnabled) radarDisplay else RadarDisplay(),
+                 radarAlertStyle = _ui.value.radarAlertStyle)
         }
     }
 
@@ -1185,6 +1270,22 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private fun drawProjection(canvas: Canvas, frame: MapRenderer.Frame?, reduced: Boolean) {
+        if(currentVideoTestMode()==2) {
+            canvas.drawColor(android.graphics.Color.rgb(24,31,39))
+            val x=canvas.width/2f; val y=canvas.height/2f
+            val phase=(android.os.SystemClock.elapsedRealtime()%2000L)/2000.0
+            dashboardText.color=android.graphics.Color.WHITE; dashboardText.textSize=17f
+            canvas.drawText("Teste de vídeo",x,y-55f,dashboardText)
+            dashboardText.textSize=13f
+            canvas.drawText("Observe o ponto em movimento",x,y+66f,dashboardText)
+            dashboardBg.color=android.graphics.Color.rgb(65,80,97)
+            canvas.drawCircle(x,y,37f,dashboardBg)
+            dashboardText.color=android.graphics.Color.rgb(112,220,139)
+            val a=phase*2.0*Math.PI
+            canvas.drawCircle(x+32f*kotlin.math.cos(a).toFloat(),y+32f*kotlin.math.sin(a).toFloat(),9f,dashboardText)
+            dashboardBg.color=0xE61A2129.toInt()
+            return
+        }
         if (frame == null || (frame.riderLat == null && frame.destLat == null)) {
             canvas.drawColor(android.graphics.Color.rgb(24,31,39))
             dashboardText.color = android.graphics.Color.WHITE

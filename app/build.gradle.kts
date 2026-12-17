@@ -40,8 +40,8 @@ android {
         applicationId = "com.opendash.app"
         minSdk = 24
         targetSdk = 36
-        versionCode = 33
-        versionName = "0.21"
+        versionCode = 34
+        versionName = "0.22"
 
         buildConfigField(
             "String",

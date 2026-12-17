@@ -44,6 +44,7 @@ class MapRenderer(private val tiles: TileProvider) {
         val gpsLost: Boolean = false,
         val darkTheme: Boolean = false,
         val radars: RadarDisplay = RadarDisplay(),
+        val radarAlertStyle: RadarAlertStyle = RadarAlertStyle(),
     )
 
     private val bgColor = Color.rgb(229, 227, 223)
@@ -123,6 +124,9 @@ class MapRenderer(private val tiles: TileProvider) {
     private var radarList: List<RadarPoint>? = null
     private var radarZoom = -1
     private var radarProjected: List<ProjectedRadar> = emptyList()
+    private var radarCredit = "© OpenStreetMap contributors"
+    private var cachedRadarAlert: RadarAlert? = null
+    private var cachedRadarText = ""
     private val radarInk = Paint(Paint.ANTI_ALIAS_FLAG)
     private val radarText = Paint(Paint.ANTI_ALIAS_FLAG).apply { textAlign=Paint.Align.CENTER; isFakeBoldText=true; textSize=10f }
     private val radarAlertText = Paint(Paint.ANTI_ALIAS_FLAG).apply { textAlign=Paint.Align.CENTER; isFakeBoldText=true; textSize=13f }
@@ -261,6 +265,7 @@ class MapRenderer(private val tiles: TileProvider) {
         // Radar coordinates are projected only when the GPS-cadence list or zoom changes.
         if (radarList !== f.radars.points || radarZoom != f.zoom) {
             radarList=f.radars.points; radarZoom=f.zoom
+            radarCredit=if(f.radars.points.any { it.source=="CTTU" }) "© OpenStreetMap contributors · CTTU Recife" else "© OpenStreetMap contributors"
             radarProjected=f.radars.points.map { p -> ProjectedRadar(
                 Mercator.lngToTileX(p.lng,f.zoom)*ts, Mercator.latToTileY(p.lat,f.zoom)*ts,
                 p.limit?.toString() ?: "R") }
@@ -343,15 +348,20 @@ class MapRenderer(private val tiles: TileProvider) {
         }
 
         f.radars.alert?.let { a ->
-            val msg = "Radar próximo · ${a.distanceM} m" + (a.radar.limit?.let { " · $it km/h" } ?: "")
-            val center=w/2f; val y=h-55f
-            val half=radarAlertText.measureText(msg)/2+12f
+            if(cachedRadarAlert!=a) {
+                cachedRadarAlert=a
+                cachedRadarText="Radar próximo · ${a.distanceM} m" + (a.radar.limit?.let { " · $it km/h" } ?: "")
+            }
+            radarAlertText.textSize=13f
+            val bounds=RadarAlertLayout.bounds(w.toFloat(),h.toFloat(),radarAlertText.measureText(cachedRadarText)+24f,25f,f.radarAlertStyle)
+            radarAlertText.textSize=13f*bounds.scale
             radarInk.color=Color.argb(238,32,34,40)
-            canvas.drawRoundRect(center-half,y-13f,center+half,y+10f,8f,8f,radarInk)
+            canvas.drawRoundRect(bounds.cx-bounds.halfW,bounds.cy-bounds.halfH,bounds.cx+bounds.halfW,bounds.cy+bounds.halfH,8f*bounds.scale,8f*bounds.scale,radarInk)
             radarAlertText.color=Color.rgb(255,210,115)
-            canvas.drawText(msg,center,y+3f,radarAlertText)
+            val fm=radarAlertText.fontMetrics
+            canvas.drawText(cachedRadarText,bounds.cx,bounds.cy-(fm.ascent+fm.descent)/2,radarAlertText)
         }
-        val credit = if(f.radars.points.any { it.source == "CTTU" }) "© OpenStreetMap contributors · CTTU Recife" else "© OpenStreetMap contributors"
+        val credit = radarCredit
         val creditW = attributionPaint.measureText(credit) + 12f
         val creditX = w / 2f
         canvas.drawRoundRect(creditX-creditW/2, h-22f, creditX+creditW/2, h-5f, 4f, 4f, attributionBg)

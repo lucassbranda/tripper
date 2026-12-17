@@ -41,6 +41,9 @@ class DashSocket(private val network: android.net.Network? = null) : AutoCloseab
     private val rtpSocket: DatagramSocket
 
     private val seq = AtomicInteger(0)
+    // One receiver per socket; reuse its scratch storage instead of allocating 64 KiB for each ACK.
+    private val receivePacket = DatagramPacket(ByteArray(BUF), BUF)
+    private val lastTxLog = java.util.concurrent.atomic.AtomicLong(-1000L)
 
     init {
         var tx:  DatagramSocket? = null
@@ -73,7 +76,9 @@ class DashSocket(private val network: android.net.Network? = null) : AutoCloseab
     /** Send a K1G control packet (seq patched here, like K1GTx in the reference). */
     fun send(data: ByteArray) {
         val pkt = K1GPacket.patchSeq(data, seq.getAndIncrement())
-        DebugLog.d(TAG) { "TX →$BROADCAST:$CTRL_PORT  ${pkt.size}B  ${pkt.hex()}" }
+        val now=android.os.SystemClock.elapsedRealtime()
+        val previous=lastTxLog.get()
+        if(now-previous>=1000L && lastTxLog.compareAndSet(previous,now)) DebugLog.d(TAG) { "TX →$BROADCAST:$CTRL_PORT  ${pkt.size}B" }
         // UDP fire-and-forget: a dropped/unreachable link (ENETUNREACH, EBADF) must never
         // crash the app — the session will fail and reconnect.
         try {
@@ -97,11 +102,11 @@ class DashSocket(private val network: android.net.Network? = null) : AutoCloseab
      * session instead of letting the exception crash the whole app.
      */
     suspend fun receive(): ByteArray? = withContext(Dispatchers.IO) {
-        val buf = DatagramPacket(ByteArray(BUF), BUF)
+        val buf = receivePacket
+        buf.length = BUF
         return@withContext try {
             rxSocket.receive(buf)
             val bytes = buf.data.copyOf(buf.length)
-            DebugLog.d(TAG) { "RX ←${buf.address?.hostAddress}:${buf.port}  ${bytes.size}B  ${bytes.hex()}" }
             bytes
         } catch (_: java.net.SocketTimeoutException) {
             null

@@ -13,7 +13,7 @@ import com.example.opendash.util.DebugLog
  *  - SEI (type 6) and AUD (type 9): discard
  *  - All other slices (types 1–4): send as-is
  */
-class NalProcessor(private val onNal: (ByteArray, Boolean) -> Unit) {
+class NalProcessor {
     private val START_CODE_4 = byteArrayOf(0, 0, 0, 1)
     private val TAG = "NalProcessor"
 
@@ -22,17 +22,22 @@ class NalProcessor(private val onNal: (ByteArray, Boolean) -> Unit) {
     private var loggedParams = false
     private var idrCount = 0
 
-    fun process(annexB: ByteArray) {
+    /** One MediaCodec output buffer = one access unit; config-only outputs are not frames. */
+    fun process(annexB: ByteArray, ptsUs: Long, nowMs: Long): EncodedAccessUnit? {
+        val out = ArrayList<ByteArray>(2)
+        var key = false
+        var hasSlice = false
         for (nal in split(annexB)) {
             if (nal.isEmpty()) continue
             when (val type = nal[0].toInt() and 0x1F) {
                 7    -> sps = normalizeSpsForDash(nal)
                 8    -> pps = nal
-                5    -> emitIdr(nal)
+                5    -> { out.add(emitIdr(nal)); key=true; hasSlice=true }
                 6, 9 -> Unit // SEI, AUD — discard
-                else -> if (type in 1..4 || type in 10..12) onNal(nal, false)
+                else -> if (type in 1..4 || type in 10..12) { out.add(nal); if(type in 1..4) hasSlice=true }
             }
         }
+        return if(hasSlice) EncodedAccessUnit(out,ptsUs,key,nowMs) else null
     }
 
     /**
@@ -54,7 +59,7 @@ class NalProcessor(private val onNal: (ByteArray, Boolean) -> Unit) {
         return sps
     }
 
-    private fun emitIdr(idr: ByteArray) {
+    private fun emitIdr(idr: ByteArray): ByteArray {
         val s = sps; val p = pps
         if (!loggedParams && s != null && p != null) {
             loggedParams = true
@@ -67,7 +72,7 @@ class NalProcessor(private val onNal: (ByteArray, Boolean) -> Unit) {
             s + START_CODE_4 + p + START_CODE_4 + idr
         } else idr
         if (++idrCount <= 3) DebugLog.d(TAG) { "emit IDR #$idrCount (${nal.size}B bundled)" }
-        onNal(nal, true)
+        return nal
     }
 
     private fun ByteArray.hex() = joinToString(" ") { "%02X".format(it) }
