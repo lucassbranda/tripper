@@ -229,31 +229,44 @@ fun SettingsScreen(
         SectionLabel("Diagnóstico de vídeo")
         SettingsGroup(padding=14.dp) {
             Text("Teste com a moto parada e sem rota. O modo de teste usa o limite de FPS selecionado sem redução por inatividade; a proteção térmica continua ativa. Volte ao modo normal antes de sair.",color=TextMid,fontSize=12.sp)
-            val testOptions=listOf(0 to "Normal",1 to "Teste A — mapa real",2 to "Teste B — animação sem mapa")
+            val testOptions=listOf(0 to "Normal",1 to "Teste A — mapa real",2 to "Teste B — animação sem mapa",
+                3 to "Teste C — mapa em movimento contínuo",4 to "Teste D — mapa com GPS simulado")
             for((mode,name) in testOptions) {
                 Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically) {
                     androidx.compose.material3.RadioButton(selected=dash.videoTestMode==mode,
-                        enabled=mode==0 || !dash.hasRoute,onClick={dashViewModel.setVideoTestMode(mode)})
+                        enabled=mode==0 || (dash.stage==com.example.opendash.viewmodel.ConnStage.STREAMING && !dash.hasRoute && dash.destLatLng==null),onClick={dashViewModel.setVideoTestMode(mode)})
                     Text(name,color=TextHi,fontSize=14.sp)
                 }
             }
+            Text("C e D • Mesmo percurso de 30 s em Recife, a 54 km/h, com curva entre 10 e 20 s. D usa posições simuladas a cada segundo e interpolação. Mantenha o mesmo zoom. O teste volta ao modo normal sozinho.",color=TextMid,fontSize=12.sp)
+            if(dash.videoTestMode!=0) Text("Teste em andamento • ${dash.trialSeconds} / 30 s",color=Gold,fontSize=14.sp)
+            else if(dash.trialReports.isNotEmpty()) Text("${dash.trialNotice} • ${dash.trialReports.size} relatórios em memória",color=TextHi,fontSize=13.sp)
+            if(dash.trialReports.isNotEmpty()) {
+                Text(dash.trialReports.first(),color=TextMid,fontSize=12.sp)
+                OpenDashBtn("Copiar testes concluídos",onClick={
+                    val cb=ctx.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+                    cb.setPrimaryClip(android.content.ClipData.newPlainText("Testes V0.23",dash.trialReports.reversed().joinToString("\n")))
+                    android.widget.Toast.makeText(ctx,"Relatórios copiados",android.widget.Toast.LENGTH_SHORT).show()
+                },variant=BtnVariant.Secondary,modifier=Modifier.fillMaxWidth())
+            }
             val d=dash.videoDiagnostics
+            val ackLabel=if(dash.decodedFps>0f) "%.1f FPS".format(dash.decodedFps) else "sem confirmação"
             fun intervals(v:com.example.opendash.dash.video.IntervalSummary):String =
-                if(v.count==0) "Aguardando" else "%.0f / %d ms".format(v.mean,v.worst)
+                if(v.count==0) "Sem amostras" else "%.0f / %d ms".format(v.mean,v.worst)
             Text("Intervalo médio / maior nos últimos ~2 segundos",color=TextMid,fontSize=12.sp)
             Text("Renderização: ${intervals(d.rendered)}",color=TextHi,fontSize=13.sp)
             Text("Codificação: ${intervals(d.encoded)}",color=TextHi,fontSize=13.sp)
             Text("Envio RTP: ${intervals(d.sent)}",color=TextHi,fontSize=13.sp)
             Text("Confirmação painel: ${intervals(d.confirmed)}",color=TextHi,fontSize=13.sp)
-            Text("Alvo: ${dash.targetFps} • codificado: %.1f • enviado: %.1f • confirmado: %.1f FPS".format(dash.effectiveFps,d.sentFps,dash.decodedFps),color=TextHi,fontSize=12.sp)
+            Text("Alvo: ${dash.targetFps} • codificado: %.1f • enviado: %.1f • ACK: $ackLabel".format(dash.effectiveFps,d.sentFps),color=TextHi,fontSize=12.sp)
             Text("Pior desenho: ${d.worstRenderMs} ms • envio: ${d.worstSendMs} ms • fila: ${d.worstQueueMs} ms",color=TextMid,fontSize=12.sp)
             Text("Último IDR: ${d.lastIdrBytes/1024} KiB • descartes: ${d.dropped} • ressincronizações: ${d.resyncs}",color=TextMid,fontSize=12.sp)
-            Text("Confirmações são indicações de decodificação; não medem diretamente a imagem exibida.",color=TextMid,fontSize=11.sp)
-            OpenDashBtn("Copiar diagnóstico",onClick={
+            Text("Sem ACK, a taxa exibida pelo painel é desconhecida. Ausência de ACK não reduz o perfil. O resumo guarda os últimos 6 testes até fechar o app.",color=TextMid,fontSize=11.sp)
+            OpenDashBtn("Copiar últimos 2 segundos",onClick={
                 val report=buildString {
-                    appendLine("Himalayan V0.22 • teste: ${testOptions.firstOrNull { it.first==dash.videoTestMode }?.second} • alvo ${dash.targetFps} FPS • térmico ${dash.thermal}")
+                    appendLine("Himalayan V0.23 • teste: ${testOptions.firstOrNull { it.first==dash.videoTestMode }?.second} • alvo ${dash.targetFps} FPS • térmico ${dash.thermal}")
                     appendLine("Render: ${intervals(d.rendered)} | Encode: ${intervals(d.encoded)} | RTP: ${intervals(d.sent)} | ACK: ${intervals(d.confirmed)}")
-                    appendLine("Codificado: ${dash.effectiveFps}; enviado: ${d.sentFps}; confirmado: ${dash.decodedFps} FPS")
+                    appendLine("Codificado: ${dash.effectiveFps}; enviado: ${d.sentFps}; ACK: $ackLabel")
                     appendLine("Pior desenho ${d.worstRenderMs} ms; envio ${d.worstSendMs} ms; fila ${d.worstQueueMs} ms; IDR ${d.lastIdrBytes} bytes; descartes ${d.dropped}; resyncs ${d.resyncs}")
                 }
                 val clip=ctx.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
@@ -303,7 +316,7 @@ fun SettingsScreen(
             Text("O ajuste vale imediatamente. Ao detectar movimento, o FPS volta ao limite ativo. Com aquecimento: limite automático de 8 ou 4 FPS.", color = TextMid, fontSize = 12.sp)
             if (dash.activeFps > 0) {
                 Text("Limite ativo: ${dash.activeFps} FPS • alvo atual: ${dash.targetFps} FPS", color = TextHi, fontSize = 13.sp)
-                Text("Codificado: %.1f • confirmado pelo painel: %.1f FPS".format(dash.effectiveFps, dash.decodedFps), color = TextMid, fontSize = 12.sp)
+                Text("Codificado: %.1f FPS".format(dash.effectiveFps) + if(dash.decodedFps>0f) " • ACK: %.1f FPS".format(dash.decodedFps) else " • Sem confirmação do painel", color = TextMid, fontSize = 12.sp)
                 if (dash.activeFps != dash.requestedFps) Text("Desconecte e reconecte com a moto parada para aplicar a seleção.", color = Gold, fontSize = 12.sp)
             }
             dash.fpsNotice?.let { Text(it, color = Warn, fontSize = 12.sp) }

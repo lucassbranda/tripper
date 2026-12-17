@@ -88,11 +88,13 @@ class DashSocket(private val network: android.net.Network? = null) : AutoCloseab
         }
     }
 
-    fun sendRtp(data: ByteArray) {
+    fun sendRtp(data: ByteArray):Boolean {
         try {
             rtpSocket.send(DatagramPacket(data, data.size, dashAddr, RTP_PORT))
+            return true
         } catch (e: Exception) {
             DebugLog.d(TAG) { "RTP send failed (link down?): ${e.message}" }
+            return false
         }
     }
 

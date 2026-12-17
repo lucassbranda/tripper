@@ -98,6 +98,9 @@ data class DashUiState(
     val radarAlertStyle: RadarAlertStyle = RadarAlertStyle(),
     val videoDiagnostics: VideoDiagnostics = VideoDiagnostics(),
     val videoTestMode: Int = 0,
+    val trialSeconds:Int=0,
+    val trialReports:List<String> = emptyList(),
+    val trialNotice:String="",
     val remainingKm: Double? = null,
     val etaMinutes: Int? = null,
     val maneuver: String? = null,
@@ -665,6 +668,7 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun setDestination(name: String, lat: Double?, lng: Double?, selectedRoute: Route? = null) = synchronized(navigationLock) {
+        setVideoTestMode(0)
         navigationGeneration++
         initialRouteJob?.cancel(); arrivalCount = 0; arrivalFix = Long.MIN_VALUE
         rerouteJob?.cancel(); rerouting = false; offRouteSince = 0L; lastRerouteAt = 0L
@@ -816,7 +820,7 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
         _ui.update { it.copy(radarAlertStyle=next) }
     }
     fun setVideoTestMode(mode:Int) {
-        _ui.update { it.copy(videoTestMode=if(destLat==null && destLng==null) mode.coerceIn(0,2) else 0) }
+        _ui.update { it.copy(videoTestMode=if(destLat==null && destLng==null) mode.coerceIn(0,4) else 0) }
     }
     private fun currentVideoTestMode():Int = if(destLat==null && destLng==null) _ui.value.videoTestMode else 0
 
@@ -864,7 +868,10 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
             ensureActive()
             if (session.state.value != DashState.READY) return@launch
             val generation = session.connectionGeneration
-            val packetizer = RtpPacketizer { rtpPkt -> if (session.connectionGeneration == generation) session.sendRtp(rtpPkt) }
+            var sendFailed=false
+            val packetizer = RtpPacketizer { rtpPkt ->
+                if(session.connectionGeneration!=generation || !session.sendRtp(rtpPkt)) sendFailed=true
+            }
             var nalProc = NalProcessor()
             val queue = PacedVideoQueue(3)
             val clock = VideoRtpClock()
@@ -882,6 +889,7 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
                 val now=android.os.SystemClock.elapsedRealtime()
                 nalProc.process(bytes,ptsUs,now)?.let { frame ->
                     encodedTiming.record(now)
+                    session.trial?.encode(now)
                     encodedFrames.incrementAndGet()
                     if(frame.key) lastIdrBytes.set(frame.bytes)
                     if(queue.offer(frame)) needSync.set(true)
@@ -894,6 +902,14 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
             }
             var enc: DashEncoder? = null
             var sender: Job? = null
+            var baseline=0L to 0L
+            fun finishTrial(now:Long,reason:String) {
+                val trial=session.trial ?: return
+                session.trial=null
+                val counts=queue.counters()
+                val report=trial.report(now,reason,counts.first-baseline.first,counts.second-baseline.second)
+                _ui.update { it.copy(trialReports=(listOf(report)+it.trialReports).take(6),trialSeconds=0,trialNotice=reason) }
+            }
             try {
                 enc = try { prepare(activeMode) } catch (e: Exception) {
                     activeMode = FrameRateMode.COMPATIBILITY
@@ -924,11 +940,13 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
                         val ts=clock.next(frame.ptsUs,targetRate.get())
                         // All NALs of this frame share one timestamp; only the last has the marker.
                         // Retain firmware-specific SPS/PPS/IDR bundling and existing RTP socket.
+                        sendFailed=false
                         for(i in frame.nals.indices) packetizer.packetize(frame.nals[i],i==frame.nals.lastIndex,ts)
                         lastStart=start
                         sentTiming.record(start)
                         sentCount.incrementAndGet()
                         val duration=android.os.SystemClock.elapsedRealtime()-start
+                        session.trial?.send(start,start-frame.queuedMs,duration,frame.bytes,frame.key,sendFailed)
                         worstSend.updateAndGet { maxOf(it,duration) }
                         worstQueue.updateAndGet { maxOf(it,start-frame.queuedMs) }
                     }
@@ -943,14 +961,34 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
                 var lastRecovery = 0L
                 var failures = 0
                 var lastReduced = _ui.value.reducedMap
-                var lastTestMode=currentVideoTestMode()
+                var lastTestMode=0
                 var lastQueueSync=Long.MIN_VALUE
                 while (isActive && session.state.value == DashState.STREAMING && session.connectionGeneration == generation) {
                     val start = android.os.SystemClock.elapsedRealtime()
                     try {
                         val video = enc ?: error("Codificador indisponível")
                         val reduced = _ui.value.reducedMap
-                        val testMode=currentVideoTestMode()
+                        var testMode=currentVideoTestMode()
+                        val currentFix=location.location.value
+                        val moving=currentFix!=null && currentFix.hasSpeed() && currentFix.speed>1.4f &&
+                            (start-currentFix.elapsedRealtimeNanos/1000000L) in 0L..3000L
+                        val done=session.trial?.let { start-it.start>=30000L } == true
+                        if(testMode!=0 && (moving || done)) {
+                            testMode=0
+                            _ui.update { it.copy(videoTestMode=0) }
+                        }
+                        if(testMode!=lastTestMode) {
+                            finishTrial(start,when { moving->"Movimento detectado"; done->"Concluído"; else->"Interrompido" })
+                            if(testMode!=0) {
+                                baseline=queue.counters()
+                                session.trial=com.example.opendash.dash.video.TrialLog(testMode,start,activeMode.maxFps,zoom,_ui.value.adaptiveMotion)
+                                _ui.update { it.copy(trialNotice="Em andamento",trialSeconds=0) }
+                            }
+                        }
+                        val trial=session.trial
+                        val elapsedTrial=if(trial==null) 0L else start-trial.start
+                        if(trial!=null && _ui.value.trialSeconds!=(elapsedTrial/1000).toInt())
+                            _ui.update { it.copy(trialSeconds=(elapsedTrial/1000).toInt()) }
                         if(lastProjectionRevision != session.projectionRevision || reduced != lastReduced || testMode!=lastTestMode) {
                             lastProjectionRevision=session.projectionRevision; lastReduced=reduced; lastTestMode=testMode
                             queue.reset()
@@ -963,11 +1001,17 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
                         }
                         video.drain()
                         tick(render = true)
-                        val frame = preparedFrame
+                        val frame = if(trial!=null && testMode>=3) {
+                            val p=trial.pose(elapsedTrial)
+                            MapRenderer.Frame(centerLat=p.lat,centerLng=p.lng,zoom=zoom,headingUp=true,heading=p.heading,
+                                riderLat=p.lat,riderLng=p.lng,darkTheme=_ui.value.mapDark)
+                        } else preparedFrame
                         val renderStart=android.os.SystemClock.elapsedRealtime()
                         video.renderFrame { canvas -> drawProjection(canvas, frame, reduced) }
                         val renderEnd=android.os.SystemClock.elapsedRealtime()
                         renderedTiming.record(renderEnd)
+                        trial?.render(renderEnd,renderEnd-renderStart,testMode!=2 && mapRenderer.missingTile,
+                            FrameRatePolicy.target(activeMode,true,_ui.value.thermal))
                         worstRender=maxOf(worstRender,renderEnd-renderStart)
                         video.drain()
                         failures = 0
@@ -999,7 +1043,7 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
                         val confirmed = (decoded-decodedAt)*1000f/elapsed
                         if (confirmed > 0f && reconnectAttempt != 0) reconnectAttempt = 0
                         val target = _ui.value.targetFps
-                        lowAckWindows = if (target > 5 && sentFps >= 4 && confirmed < sentFps * 0.25f) lowAckWindows+1 else 0
+                        lowAckWindows = if (target > 5 && sentFps >= 4 && confirmed > 0f && confirmed < sentFps * 0.25f && currentVideoTestMode()==0) lowAckWindows+1 else 0
                         if (lowAckWindows >= 3 && now-lastRecovery > 15000L) {
                             val lower = FrameRatePolicy.lower(activeMode)
                             if (lower != activeMode) {
@@ -1047,6 +1091,8 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
                 }
             } finally {
                 sender?.cancel()
+                finishTrial(android.os.SystemClock.elapsedRealtime(),"Conexão encerrada")
+                _ui.update { it.copy(videoTestMode=0) }
                 enc?.release()
             }
         }
@@ -1300,7 +1346,13 @@ class DashViewModel(app: Application) : AndroidViewModel(app) {
         canvas.scale(vp.scale,vp.scale)
         canvas.clipRect(0f,0f,canvas.width.toFloat(),canvas.height.toFloat())
         mapRenderer.draw(canvas, frame)
-        drawMapStatus(canvas,canvas.width)
+        if(currentVideoTestMode()>=3) {
+            val x=canvas.width/2f
+            dashboardText.textSize=13f
+            dashboardText.color=android.graphics.Color.WHITE
+            canvas.drawRoundRect(x-65f,42f,x+65f,65f,7f,7f,dashboardBg)
+            canvas.drawText("SIMULAÇÃO "+(if(currentVideoTestMode()==3) "C" else "D")+" · "+_ui.value.trialSeconds+"s",x,58f,dashboardText)
+        } else drawMapStatus(canvas,canvas.width)
         canvas.restoreToCount(save)
     }
 

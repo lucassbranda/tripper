@@ -183,9 +183,9 @@ class DashSession(private val scope: CoroutineScope) {
         true
     }
 
-    fun sendRtp(packet: ByteArray) {
-        if (!projectionPaused && !routeOpening) socket?.sendRtp(packet)
-    }
+    @Volatile var trial:com.example.opendash.dash.video.TrialLog?=null
+    fun sendRtp(packet: ByteArray):Boolean =
+        !projectionPaused && !routeOpening && socket?.sendRtp(packet)==true
 
     // Inbound mode signal comes from the physical dash, never a guessed RPM.
     // The experimental transition only uses existing, display-only commands.
@@ -437,6 +437,7 @@ class DashSession(private val scope: CoroutineScope) {
                 lastDecodedAt = android.os.SystemClock.elapsedRealtime()
                 decodedCount.incrementAndGet()
                 ackIntervals.record(lastDecodedAt)
+                trial?.ack(lastDecodedAt)
                 continue
             }
             // ── 09 04 55: P-frame decoded → q3c.K2 ──
@@ -447,6 +448,7 @@ class DashSession(private val scope: CoroutineScope) {
                 lastDecodedAt = android.os.SystemClock.elapsedRealtime()
                 decodedCount.incrementAndGet()
                 ackIntervals.record(lastDecodedAt)
+                trial?.ack(lastDecodedAt)
                 continue
             }
             // Official APK: 09 07 55/AA selects analog/digital.

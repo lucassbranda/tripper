@@ -168,7 +168,10 @@ class MapRenderer(private val tiles: TileProvider) {
         }
     }
 
+    var missingTile=false
+        private set
     fun draw(canvas: Canvas, f: Frame) {
+        missingTile=false
         val w = canvas.width
         val h = canvas.height
         // drawColor ignores transforms; a rect respects reduced viewport clipping.
@@ -238,6 +241,7 @@ class MapRenderer(private val tiles: TileProvider) {
             if (bmp != null) {
                 canvas.drawBitmap(bmp, null, tmpRect, tilePaint)
             } else {
+                if(f.zoom<=19 || tiles.cached(19,tx shr 1,ty shr 1)==null) missingTile=true
                 drawCachedFallback(canvas,f.zoom,tx,ty)
             }
         }
